@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+# The core's default.csv with one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used).
+# nvs and spiffs (LittleFS) keep their offsets and sizes, so settings, history and recorded IR commands survive.
+# Compile with --build-property upload.maximum_size=2621440 (the board definition still says 1.25 MB).
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x280000,
+spiffs,   data, spiffs,  0x290000,0x160000,
+coredump, data, coredump,0x3F0000,0x10000,

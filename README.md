@@ -21,10 +21,20 @@ arduino-cli lib install IRremoteESP8266
 Compile, flash over USB (replace `COMx` with the board's port, see `arduino-cli board list`) and open the serial log:
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:nodemcu-32s .
+arduino-cli compile --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .
 arduino-cli upload  --fqbn esp32:esp32:nodemcu-32s -p COMx .
 arduino-cli monitor -p COMx -c baudrate=115200
 ```
+
+`partitions.csv` in the sketch folder replaces the core's partition table: one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used). Settings (NVS) and LittleFS keep their place, so history and recorded IR commands survive the switch. The board definition still says 1.25 MB, hence `--build-property upload.maximum_size=2621440`.
+
+# Telegram bot
+1. In Telegram, talk to BotFather, send `/newbot` and copy the token.
+2. Web UI → **Telegram** tab: paste the token, switch it on, Save.
+3. Send any message to your bot. It shows up under **Allowed chats** as rejected; press **Add**, then **Save**.
+4. Press **Send test message**.
+
+Only the listed chats get answers; everyone else is ignored.
 
 # Remote access (from outside the home network)
 The web UI has no login and no HTTPS. Anyone who reaches it can switch the unit, change the timer and rules, toggle the relays and write raw Modbus registers (`/api/raw`, `/api/addr`). **Do not port-forward the router to `192.168.1.200`.** Basic auth on the ESP32 would not help, because the password would travel in plain text. TLS on the ESP32 is slow and needs certificates on the device.

@@ -36,6 +36,8 @@
 #include <IRsend.h>
 #include <IRac.h>
 #include <IRutils.h>
+#include <NetworkClientSecure.h>
+#include <HTTPClient.h>
 #include "page.h"
 
 // ============================================================ hardware
@@ -147,6 +149,22 @@ struct SplitUnit {
 struct SplitRun { uint32_t txMs, offAtMs, dirtyMs; int8_t last; bool tx, offSet, dirty; };   // runtime only, not stored
 struct ScanRes { bool known = false; int16_t proto = -1, model = -1; uint16_t bits = 0; String desc; std::vector<uint16_t> raw; };
 
+// Telegram bot. Own NVS key "tg", so cfg is untouched. The token never leaves the controller (GET shows it masked).
+const uint32_t TG_MAGIC = 0x54473031;   // "TG01"
+const int TG_CHATS = 3, TG_TOK = 64, TG_NAME = 48, TG_QN = 8;
+struct TgCfg {
+  uint32_t magic;
+  uint8_t on, poll;                // enabled; getUpdates interval (s)
+  char tok[TG_TOK];
+  int64_t chat[TG_CHATS];          // allowed chat IDs (negative for groups), 0 = empty slot
+  char name[TG_CHATS][TG_NAME];    // used in replies and log lines (UTF-8)
+  uint8_t evLink, evBoot, evSens, evWall, evFrost, evHot, evByp, evSpl;   // notifications on/off
+  uint8_t sensMin, rate;           // sensor error after N min; the same event at most once per N min (0 = no limit)
+  int8_t frostT, hotT;             // SA below / RA above, °C
+  uint8_t repOn; uint16_t repAt;   // daily summary; minutes of the day
+};
+struct TgMsg { int64_t chat; String text; };
+
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
 // History records. Temperatures are x10 °C, NOVAL = no value.
@@ -226,6 +244,17 @@ const uint32_t SCAN_MS = 15000;
 ScanRes scanRes;
 const char *SPL_MODE[] = {"auto", "cool", "heat", "dry", "fan"};
 const char *SPL_FAN[] = {"auto", "min", "low", "medium", "high", "max"};
+
+TgCfg tg;
+NetworkClientSecure tgTls;
+HTTPClient tgHttp;
+uint8_t tgSt = 0;                            // 0 disabled, 1 not set up (no token or no chat), 2 working, 3 error (backing off)
+String tgErr;
+uint32_t tgOkMs = 0, tgErrMs = 0, tgUpdMs = 0, tgSent = 0, tgNextMs = 0, tgPollMs = 0, tgBackoff = 0;
+bool tgFresh = true, tgHeapLogged = false;   // tgFresh: after boot / token change, skip what was sent while not listening
+int64_t tgOffset = 0;
+TgMsg tgQ[TG_QN]; int tgQHead = 0, tgQLen = 0;
+int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that wrote but is not allowed (RAM only)
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -347,10 +376,21 @@ void loadConfig() {
   if (prefs.getBytesLength("des") == sizeof des) prefs.getBytes("des", &des, sizeof des);
   if (prefs.getBytesLength("ac") == sizeof ac) prefs.getBytes("ac", &ac, sizeof ac);
   if (ac.magic != AC_MAGIC) ac = {AC_MAGIC, 0, 0, 23, 2, 1, 5, 1320, 480};
+  if (prefs.getBytesLength("tg") == sizeof tg) prefs.getBytes("tg", &tg, sizeof tg);
+  if (tg.magic != TG_MAGIC) tgDefaults();
+}
+
+void tgDefaults() {
+  memset(&tg, 0, sizeof tg);
+  tg.magic = TG_MAGIC; tg.poll = 5;
+  tg.evLink = tg.evBoot = tg.evSens = tg.evFrost = tg.evByp = tg.evSpl = 1;
+  tg.sensMin = 10; tg.rate = 30; tg.frostT = 5; tg.hotT = 28;
+  tg.repOn = 1; tg.repAt = 1260;
 }
 
 void saveConfig() { prefs.putBytes("cfg", &cfg, sizeof cfg); }
 void saveAc() { prefs.putBytes("ac", &ac, sizeof ac); }
+void saveTg() { prefs.putBytes("tg", &tg, sizeof tg); }
 
 void saveDesiredIfDirty() {
   if (desDirty && millis() - desDirtyMs > 30000) {
@@ -875,6 +915,274 @@ void scanTick() {
     return;
   }
   if (millis() - scanMs >= SCAN_MS) { irrecv.disableIRIn(); scanSt = 3; }
+}
+
+// ============================================================ Telegram bot
+// Outgoing HTTPS only (api.telegram.org), short polling (getUpdates?timeout=0), one request per loop pass.
+// Root CA of api.telegram.org: Go Daddy Root Certificate Authority - G2 (valid until 2037-12-31).
+const char TG_CA[] = R"PEM(-----BEGIN CERTIFICATE-----
+MIIDxTCCAq2gAwIBAgIBADANBgkqhkiG9w0BAQsFADCBgzELMAkGA1UEBhMCVVMx
+EDAOBgNVBAgTB0FyaXpvbmExEzARBgNVBAcTClNjb3R0c2RhbGUxGjAYBgNVBAoT
+EUdvRGFkZHkuY29tLCBJbmMuMTEwLwYDVQQDEyhHbyBEYWRkeSBSb290IENlcnRp
+ZmljYXRlIEF1dGhvcml0eSAtIEcyMB4XDTA5MDkwMTAwMDAwMFoXDTM3MTIzMTIz
+NTk1OVowgYMxCzAJBgNVBAYTAlVTMRAwDgYDVQQIEwdBcml6b25hMRMwEQYDVQQH
+EwpTY290dHNkYWxlMRowGAYDVQQKExFHb0RhZGR5LmNvbSwgSW5jLjExMC8GA1UE
+AxMoR28gRGFkZHkgUm9vdCBDZXJ0aWZpY2F0ZSBBdXRob3JpdHkgLSBHMjCCASIw
+DQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL9xYgjx+lk09xvJGKP3gElY6SKD
+E6bFIEMBO4Tx5oVJnyfq9oQbTqC023CYxzIBsQU+B07u9PpPL1kwIuerGVZr4oAH
+/PMWdYA5UXvl+TW2dE6pjYIT5LY/qQOD+qK+ihVqf94Lw7YZFAXK6sOoBJQ7Rnwy
+DfMAZiLIjWltNowRGLfTshxgtDj6AozO091GB94KPutdfMh8+7ArU6SSYmlRJQVh
+GkSBjCypQ5Yj36w6gZoOKcUcqeldHraenjAKOc7xiID7S13MMuyFYkMlNAJWJwGR
+tDtwKj9useiciAF9n9T521NtYJ2/LOdYq7hfRvzOxBsDPAnrSTFcaUaz4EcCAwEA
+AaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYE
+FDqahQcQZyi27/a9BUFuIMGU2g/eMA0GCSqGSIb3DQEBCwUAA4IBAQCZ21151fmX
+WWcDYfF+OwYxdS2hII5PZYe096acvNjpL9DbWu7PdIxztDhC2gV7+AJ1uP2lsdeu
+9tfeE8tTEH6KRtGX+rcuKxGrkLAngPnon1rpN5+r5N9ss4UXnT3ZJE95kTXWXwTr
+gIOrmgIttRD02JDHBHNA7XIloKmf7J6raBKZV8aPEjoJpL1E/QYVN8Gb5DKj7Tjo
+2GTzLH4U/ALqn83/B2gX2yKQOC16jdFU8WnjXzPKej17CuPKf1855eJ1usV2GDPO
+LPAvTK33sefOT6jEm0pUBsV/fdUID+Ic/n4XuKxe9tQWskMJDE32p2u0mYRlynqI
+4uJEvlz36hz1
+-----END CERTIFICATE-----
+)PEM";
+
+String i64s(int64_t v) { char b[24]; snprintf(b, sizeof b, "%lld", (long long)v); return b; }
+
+String utf8Cut(const String &s, unsigned maxB) {   // at most maxB bytes, not in the middle of a character
+  if (s.length() <= maxB) return s;
+  unsigned n = maxB;
+  while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;
+  return s.substring(0, n);
+}
+
+String tgEsc(const String &s) {   // JSON string for a message text: keeps line breaks
+  String o; o.reserve(s.length() + 16);
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (c == '\n') o += "\\n";
+    else if ((uint8_t)c >= 32) o += c;
+  }
+  return o;
+}
+
+// ---- minimal JSON reader for Bot API replies: values are found by key at the top level of an object
+int jWs(const String &s, int i) { while (i >= 0 && i < (int)s.length() && isspace((uint8_t)s[i])) i++; return i; }
+
+int jSkip(const String &s, int i) {   // i = start of a value; returns the index after it, -1 if malformed
+  int n = s.length();
+  i = jWs(s, i);
+  if (i < 0 || i >= n) return -1;
+  char c = s[i];
+  if (c == '"') {
+    for (i++; i < n; i++) { if (s[i] == '\\') i++; else if (s[i] == '"') return i + 1; }
+    return -1;
+  }
+  if (c == '{' || c == '[') {
+    int d = 0;
+    for (; i < n; i++) {
+      char x = s[i];
+      if (x == '"') { int e = jSkip(s, i); if (e < 0) return -1; i = e - 1; }
+      else if (x == '{' || x == '[') d++;
+      else if ((x == '}' || x == ']') && --d == 0) return i + 1;
+    }
+    return -1;
+  }
+  while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' && !isspace((uint8_t)s[i])) i++;
+  return i;
+}
+
+int jKey(const String &s, int o, const char *key) {   // o = start of an object; returns the value start, -1 if absent
+  int n = s.length(), kl = strlen(key);
+  o = jWs(s, o);
+  if (o < 0 || o >= n || s[o] != '{') return -1;
+  int i = jWs(s, o + 1);
+  while (i < n && s[i] == '"') {
+    int ke = jSkip(s, i);
+    if (ke < 0) return -1;
+    bool hit = ke - i - 2 == kl && strncmp(s.c_str() + i + 1, key, kl) == 0;
+    i = jWs(s, ke);
+    if (i >= n || s[i] != ':') return -1;
+    int v = jWs(s, i + 1);
+    if (hit) return v;
+    i = jWs(s, jSkip(s, v));
+    if (i < 0 || i >= n || s[i] != ',') return -1;
+    i = jWs(s, i + 1);
+  }
+  return -1;
+}
+
+int64_t jInt(const String &s, int v) { return v < 0 ? 0 : strtoll(s.c_str() + v, nullptr, 10); }
+bool jTrue(const String &s, int v) { return v >= 0 && strncmp(s.c_str() + v, "true", 4) == 0; }
+
+String jStr(const String &s, int v) {   // decodes a JSON string; \uXXXX (and surrogate pairs) become UTF-8
+  String o;
+  int n = s.length();
+  if (v < 0 || v >= n || s[v] != '"') return o;
+  auto hex4 = [&](int p) -> int32_t {
+    if (p + 4 > n) return -1;
+    int32_t x = 0;
+    for (int k = p; k < p + 4; k++) {
+      char c = s[k]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+      if (d < 0) return -1;
+      x = x * 16 + d;
+    }
+    return x;
+  };
+  auto put = [&](uint32_t c) {
+    if (!c) return;
+    if (c < 0x80) o += (char)c;
+    else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
+    else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+    else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+  };
+  for (int i = v + 1; i < n; i++) {
+    char c = s[i];
+    if (c == '"') break;
+    if (c != '\\') { o += c; continue; }
+    if (++i >= n) break;
+    switch (s[i]) {
+      case 'n': o += '\n'; break;
+      case 't': o += '\t'; break;
+      case 'r': case 'b': case 'f': break;
+      case 'u': {
+        int32_t h = hex4(i + 1);
+        if (h < 0) return o;
+        i += 4;
+        uint32_t cp = h;
+        if (h >= 0xD800 && h < 0xDC00 && i + 6 < n && s[i + 1] == '\\' && s[i + 2] == 'u') {
+          int32_t l = hex4(i + 3);
+          if (l >= 0xDC00 && l < 0xE000) { cp = 0x10000 + ((h - 0xD800) << 10) + (l - 0xDC00); i += 6; }
+        }
+        put(cp);
+        break;
+      }
+      default: o += s[i];   // \" \\ \/
+    }
+  }
+  return o;
+}
+
+// ---- chats and the outgoing queue
+int tgChatIdx(int64_t id) { for (int i = 0; i < TG_CHATS; i++) if (id && tg.chat[i] == id) return i; return -1; }
+int tgChatCount() { int n = 0; for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i]) n++; return n; }
+
+String tgMasked() {
+  if (!tg.tok[0]) return "";
+  String t = tg.tok;
+  int c = t.indexOf(':');
+  return (c > 0 ? t.substring(0, c) : String("")) + ":…" + t.substring(t.length() > 4 ? t.length() - 4 : 0);
+}
+
+void tgQueue(int64_t chat, const String &text) {   // never sends inline; tgTick sends one message per pass
+  if (tgQLen == TG_QN) { tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }   // full: drop the oldest
+  tgQ[(tgQHead + tgQLen) % TG_QN] = {chat, text};
+  tgQLen++;
+}
+void tgQueueAll(const String &text) { for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i]) tgQueue(tg.chat[i], text); }
+
+// ---- HTTPS
+void tgFail(const String &e) {
+  uint32_t now = millis();
+  if (e != tgErr || now - tgErrMs > 600000UL) addLog("Telegram: %s", e.c_str());   // the same error once per 10 min
+  tgSt = 3; tgErr = e; tgErrMs = now;
+  tgBackoff = tgBackoff ? std::min<uint32_t>(tgBackoff * 2, 60000) : 5000;
+  tgNextMs = now + tgBackoff;
+}
+
+// One Bot API request. The TLS connection stays open between requests: a new handshake takes about a second.
+int tgApi(const char *method, const String &query, const String &body, String &resp) {
+  String path = String("/bot") + tg.tok + "/" + method + query;
+  if (!tgHttp.begin(tgTls, "api.telegram.org", 443, path, true)) return HTTPC_ERROR_CONNECTION_REFUSED;
+  int code;
+  if (body.length()) { tgHttp.addHeader("Content-Type", "application/json"); code = tgHttp.POST(body); }
+  else code = tgHttp.GET();
+  if (code > 0) resp = tgHttp.getString();   // error replies carry a JSON description too
+  tgHttp.end();
+  if (code <= 0) tgTls.stop();
+  else if (!tgHeapLogged) { tgHeapLogged = true; addLog("Telegram: connected, free heap %u bytes", (unsigned)ESP.getFreeHeap()); }
+  return code;
+}
+
+bool tgReplyOk(int code, const String &r, const char *what) {
+  if (code == 200 && jTrue(r, jKey(r, 0, "ok"))) {
+    tgSt = 2; tgOkMs = millis(); tgBackoff = 0;
+    return true;
+  }
+  String e = String(what) + ": " + (code < 0 ? HTTPClient::errorToString(code) : "HTTP " + String(code));
+  String d = jStr(r, jKey(r, 0, "description"));
+  if (d.length()) e += " (" + utf8Cut(d, 80) + ")";
+  tgFail(e);
+  return false;
+}
+
+void tgSendNext() {
+  TgMsg &m = tgQ[tgQHead];
+  String r, body = "{\"chat_id\":" + i64s(m.chat) + ",\"text\":\"" + tgEsc(m.text) + "\"}";
+  int code = tgApi("sendMessage", "", body, r);
+  bool ok = tgReplyOk(code, r, "send");
+  if (ok) tgSent++;
+  // drop it when sent, or when Telegram refuses it for good (chat not found, bot blocked); retry network errors and 429/5xx
+  if (ok || (code >= 400 && code < 500 && code != 429)) { m.text = String(); tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }
+}
+
+// ---- incoming
+void tgCommand(int k, const String &text) {   // k = index of the allowed chat
+  addLog("TG %s: %s", tg.name[k], utf8Cut(text, 60).c_str());
+  tgQueue(tg.chat[k], String("Hi ") + tg.name[k] + ", the HRV controller is connected.\nCommands are not available in this firmware yet.");
+}
+
+void tgUpdate(const String &r, int u) {
+  int m = jKey(r, u, "message");
+  if (m < 0) return;   // callback_query (inline buttons) comes with the commands
+  int64_t chat = jInt(r, jKey(r, jKey(r, m, "chat"), "id"));
+  tgUpdMs = millis();
+  int k = tgChatIdx(chat);
+  if (k < 0) {
+    String from = jStr(r, jKey(r, jKey(r, m, "from"), "first_name"));
+    if (chat != tgRejId) addLog("Telegram: ignored a message from %s (chat %s)", from.c_str(), i64s(chat).c_str());
+    tgRejId = chat; tgRejName = utf8Cut(from.length() ? from : i64s(chat), TG_NAME - 1); tgRejMs = millis();
+    return;
+  }
+  tgCommand(k, jStr(r, jKey(r, m, "text")));
+}
+
+void tgGetUpdates() {
+  // After boot or a token change, take only the newest update and skip it: old commands must not run late.
+  String r, q = String("?timeout=0&limit=") + (tgFresh ? "1&offset=-1" : "5&offset=" + i64s(tgOffset));
+  int code = tgApi("getUpdates", q, "", r);
+  if (!tgReplyOk(code, r, "getUpdates")) return;
+  int a = jKey(r, 0, "result"), n = r.length();
+  if (a >= 0 && r[a] == '[') {
+    for (int i = jWs(r, a + 1); i < n && r[i] == '{';) {
+      int e = jSkip(r, i);
+      if (e < 0) break;
+      int64_t id = jInt(r, jKey(r, i, "update_id"));
+      if (id >= tgOffset) tgOffset = id + 1;
+      if (!tgFresh) tgUpdate(r, i);
+      i = jWs(r, e);
+      if (i < n && r[i] == ',') i = jWs(r, i + 1);
+    }
+  }
+  tgFresh = false;
+}
+
+void tgBegin() {
+  tgTls.setCACert(TG_CA);
+  tgTls.setHandshakeTimeout(5);   // s
+  tgHttp.setReuse(true);
+  tgHttp.setConnectTimeout(3000);
+  tgHttp.setTimeout(3000);
+}
+
+void tgTick() {
+  if (!tg.on) { tgSt = 0; return; }
+  if (!tg.tok[0] || !tgChatCount()) { tgSt = 1; return; }
+  if (tgSt < 2) tgSt = 2;
+  uint32_t now = millis();
+  if ((int32_t)(now - tgNextMs) < 0 || pollNow) return;   // backing off, or a Modbus poll / write goes first
+  if (!ETH.linkUp() || !ETH.hasIP()) return;
+  if (tgQLen) { tgSendNext(); return; }                  // one request per pass
+  if (now - tgPollMs >= tg.poll * 1000UL) { tgPollMs = now; tgGetUpdates(); }
 }
 
 // ============================================================ history storage
@@ -1426,7 +1734,21 @@ void handleConfigGet() {
   j += "]},\"ac\":{\"on\":"; j += ac.on; j += ",\"tgt\":"; j += ac.tgt; j += ",\"d\":"; j += ac.d;
   j += ",\"hyst\":"; j += ac.hyst; j += ",\"hold\":"; j += ac.hold; j += ",\"hrs\":"; j += ac.hrs;
   j += ",\"from\":"; j += ac.from; j += ",\"to\":"; j += ac.to;
-  j += "}}";
+  j += "},\"tg\":{\"on\":"; j += tg.on; j += ",\"tok\":\""; j += jsonEsc(tgMasked()); j += "\",\"poll\":"; j += tg.poll;
+  j += ",\"chats\":[";
+  bool first = true;
+  for (int i = 0; i < TG_CHATS; i++) {
+    if (!tg.chat[i]) continue;
+    if (!first) j += ',';
+    first = false;
+    j += "[\""; j += i64s(tg.chat[i]); j += "\",\""; j += jsonEsc(tg.name[i]); j += "\"]";
+  }
+  j += "],\"ev\":{\"link\":"; j += tg.evLink; j += ",\"boot\":"; j += tg.evBoot; j += ",\"sens\":"; j += tg.evSens;
+  j += ",\"sensMin\":"; j += tg.sensMin; j += ",\"wall\":"; j += tg.evWall; j += ",\"frost\":"; j += tg.evFrost;
+  j += ",\"frostT\":"; j += tg.frostT; j += ",\"hot\":"; j += tg.evHot; j += ",\"hotT\":"; j += tg.hotT;
+  j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"rate\":"; j += tg.rate;
+  j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
+  j += "}}}";
   sendJson(j);
 }
 
@@ -1521,8 +1843,81 @@ void handleConfigSet() {
     acTick();
     sendOk();
     return;
+  } else if (sec == "tg") {   // own key, not in cfg
+    auto num = [](const char *k, int lo, int hi, int def) {
+      String v = server.arg(k); v.trim();
+      return v.length() ? constrain((int)lroundf(v.toFloat()), lo, hi) : def;
+    };
+    auto flag = [](const char *k) -> uint8_t { return server.arg(k).toInt() ? 1 : 0; };
+    TgCfg t = tg;
+    String tok = server.arg("tok"); tok.trim();
+    if (tok.length()) {   // empty keeps the saved token
+      int c = tok.indexOf(':');
+      bool good = c >= 5 && (int)tok.length() - c - 1 >= 30 && (int)tok.length() < TG_TOK;
+      for (int i = 0; good && i < (int)tok.length(); i++) {
+        char x = tok[i];
+        good = i < c ? isdigit((uint8_t)x) : i == c || isalnum((uint8_t)x) || x == '_' || x == '-';
+      }
+      if (!good) { sendErr("this does not look like a bot token (123456789:AA…)"); return; }
+      strlcpy(t.tok, tok.c_str(), TG_TOK);
+    }
+    t.on = flag("on");
+    t.poll = num("poll", 2, 60, 5);
+    memset(t.chat, 0, sizeof t.chat); memset(t.name, 0, sizeof t.name);
+    for (int i = 0, n = 0; i < TG_CHATS; i++) {
+      String id = server.arg("id" + String(i)), raw = server.arg("nm" + String(i)), nm;
+      id.trim(); raw.trim();
+      for (unsigned k = 0; k < raw.length(); k++) if ((uint8_t)raw[k] >= 32) nm += raw[k];
+      if (!id.length() && !nm.length()) continue;
+      bool good = id.length() > 0 && id.length() <= 16;
+      for (unsigned k = 0; good && k < id.length(); k++) good = isdigit((uint8_t)id[k]) || (k == 0 && id[k] == '-' && id.length() > 1);
+      int64_t v = good ? strtoll(id.c_str(), nullptr, 10) : 0;
+      if (!v) { sendErr("chat " + String(i + 1) + ": the ID must be a number"); return; }
+      if (nm.length() > TG_NAME - 1) { sendErr("chat " + String(i + 1) + ": name is too long"); return; }
+      for (int k = 0; k < n; k++) if (t.chat[k] == v) { sendErr("chat " + id + " is listed twice"); return; }
+      t.chat[n] = v;
+      strlcpy(t.name[n], nm.length() ? nm.c_str() : id.c_str(), TG_NAME);
+      n++;
+    }
+    t.evLink = flag("link"); t.evBoot = flag("boot"); t.evSens = flag("sens"); t.evWall = flag("wall");
+    t.evFrost = flag("frost"); t.evHot = flag("hot"); t.evByp = flag("byp"); t.evSpl = flag("spl");
+    t.sensMin = num("sensMin", 1, 120, 10); t.rate = num("rate", 0, 240, 30);
+    t.frostT = num("frostT", -20, 20, 5); t.hotT = num("hotT", 15, 40, 28);
+    t.repOn = flag("rep"); t.repAt = num("at", 0, 1439, 1260);
+    bool newTok = strcmp(t.tok, tg.tok) != 0;
+    tg = t;
+    saveTg();
+    if (newTok) { tgTls.stop(); tgFresh = true; tgOffset = 0; tgQLen = 0; tgErr = ""; tgErrMs = 0; tgOkMs = 0; }
+    if (tgRejId && tgChatIdx(tgRejId) >= 0) tgRejId = 0;
+    tgBackoff = 0; tgNextMs = millis(); tgPollMs = 0;
+    addLog("Telegram saved (%s, %d chat%s)", tg.on ? "enabled" : "disabled", tgChatCount(), tgChatCount() == 1 ? "" : "s");
+    sendOk();
+    return;
   } else { sendErr("unknown section"); return; }
   saveConfig();
+  sendOk();
+}
+
+// ============================================================ web: Telegram
+void handleTgGet() {
+  uint32_t now = millis();
+  auto ago = [&](uint32_t t) { return String(t ? (long)((now - t) / 1000) : -1L); };
+  String j; j.reserve(300);
+  j += "{\"st\":"; j += tgSt; j += ",\"ok\":"; j += ago(tgOkMs);
+  j += ",\"err\":\""; j += jsonEsc(tgErr); j += "\",\"errAgo\":"; j += tgErr.length() ? ago(tgErrMs) : String(-1);
+  j += ",\"upd\":"; j += ago(tgUpdMs); j += ",\"sent\":"; j += tgSent; j += ",\"q\":"; j += tgQLen;
+  j += ",\"heap\":"; j += ESP.getFreeHeap(); j += ",\"rej\":";
+  if (tgRejId) { j += "{\"id\":\""; j += i64s(tgRejId); j += "\",\"name\":\""; j += jsonEsc(tgRejName); j += "\",\"ago\":"; j += ago(tgRejMs); j += '}'; }
+  else j += "null";
+  j += '}';
+  sendJson(j);
+}
+
+void handleTgTest() {
+  if (!tg.on) { sendErr("the bot is disabled"); return; }
+  if (!tg.tok[0] || !tgChatCount()) { sendErr("set the token and at least one chat first"); return; }
+  tgQueueAll("✅ Test message from the HRV controller (http://" + local_IP.toString() + "/)");
+  addLog("Telegram: test message queued");
   sendOk();
 }
 
@@ -2038,7 +2433,10 @@ void setup() {
   server.on("/api/ir/stop", HTTP_POST, [] { scanStop(); sendOk(); });
   server.on("/api/ir/use", HTTP_POST, handleIrUse);
   server.on("/api/ir/learn", HTTP_POST, handleIrLearn);
+  server.on("/api/tg", HTTP_GET, handleTgGet);
+  server.on("/api/tg/test", HTTP_POST, handleTgTest);
   server.begin();
+  tgBegin();
 
   addLog("Started: http://%s/  (Modbus addr %u, %lu %s)", local_IP.toString().c_str(), cfg.addr, (unsigned long)cfg.baud, FMT_NAME[cfg.fmt]);
 }
@@ -2054,5 +2452,6 @@ void loop() {
   minuteTick();
   scanTick();
   splTick();
+  tgTick();
   saveDesiredIfDirty();
 }

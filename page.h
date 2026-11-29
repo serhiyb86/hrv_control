@@ -130,6 +130,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <button data-t="auto">Automation</button>
   <button data-t="splits">Split ACs</button>
   <button data-t="energy">Energy</button>
+  <button data-t="tg">Telegram</button>
   <button data-t="adv">Advanced / Modbus</button>
   <button data-t="manual">Manual</button>
 </nav>
@@ -383,6 +384,80 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   </div>
 </section>
 
+<!-- ================= TELEGRAM ================= -->
+<section class="tab" id="tg">
+  <div class="note">The bot only makes outgoing HTTPS requests to api.telegram.org, so nothing at home is opened to the internet. It answers only the chats listed below and ignores everyone else.</div>
+  <div class="grid">
+    <div class="card">
+      <h3>Bot connection <span class="flag" id="tgFlag" style="text-transform:none;letter-spacing:0">—</span></h3>
+      <div class="row"><label class="switch"><input type="checkbox" id="tgOn"><span class="slider"></span></label> <b>Enabled</b></div>
+      <table>
+        <tr><td>Bot token</td><td><input type="text" id="tgTok" style="width:100%" autocomplete="off" spellcheck="false"></td></tr>
+        <tr><td>Check for messages every</td><td style="white-space:nowrap"><input type="number" id="tgPoll" min="2" max="60"> s</td></tr>
+      </table>
+      <div class="mut" style="margin-top:4px">Create a bot with BotFather in Telegram (/newbot) and paste the token here. The saved token is never shown again; leave the field empty to keep it.</div>
+      <table style="margin-top:8px">
+        <tr><td>Last OK</td><td id="tgOk">—</td></tr>
+        <tr><td>Last error</td><td id="tgErr">—</td></tr>
+        <tr><td>Last message received</td><td id="tgUpd">—</td></tr>
+        <tr><td>Messages sent / waiting</td><td id="tgSent">—</td></tr>
+        <tr><td>Free memory</td><td id="tgHeap">—</td></tr>
+      </table>
+      <div class="row"><button class="btn pri" onclick="saveTg()">Save</button> <button class="btn" id="tgTestBtn" onclick="tgTest()">Send test message</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Allowed chats</h3>
+      <div class="mut" style="margin-bottom:6px">Up to 3. Each person sends any message to the bot once; it shows up below as rejected; press Add, then Save.</div>
+      <table id="tgChats"></table>
+      <div class="note warn" id="tgRej" style="display:none"></div>
+      <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Notifications</h3>
+      <table>
+        <tr><td><label><input type="checkbox" id="tgEvLink"> Modbus link lost / restored</label></td><td></td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvBoot"> Controller restarted</label></td><td class="mut">with the reason</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvSens"> Temperature sensor error for</label></td><td style="white-space:nowrap"><input type="number" id="tgSensMin" min="1" max="120"> min</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvWall"> Changed on the wall controller</label></td><td></td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvFrost"> Frost risk: supply air (SA) below</label></td><td style="white-space:nowrap"><input type="number" id="tgFrostT" step="1" min="-20" max="20"> °C</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHot"> Hot room: return air (RA) above</label></td><td style="white-space:nowrap"><input type="number" id="tgHotT" step="1" min="15" max="40"> °C</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvByp"> Air cond (bypass) on / off</label></td><td class="mut">with the reason</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvSpl"> Split AC switched off by its off timer</label></td><td></td></tr>
+        <tr><td>Same event at most once per</td><td style="white-space:nowrap"><input type="number" id="tgRate" min="0" max="240"> min</td></tr>
+      </table>
+      <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Reports</h3>
+      <div class="row"><label class="switch"><input type="checkbox" id="tgRepOn"><span class="slider"></span></label> <b>Daily summary</b> at <input type="time" id="tgRepAt"></div>
+      <div class="mut">Run hours, heat kept and lost, fan electricity and free cooling, plus min / average / max of RA, SA and FR (outdoor). Sent only when the controller time is synced. /today and /week answer with the same figures on request.</div>
+      <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
+    </div>
+
+    <div class="card" style="grid-column:1/-1;min-width:0">
+      <h3>Bot commands</h3>
+      <div style="overflow-x:auto"><table>
+        <tr><th>Command</th><th>What it does</th></tr>
+        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, air cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Air cond · Back to schedule · Refresh</td></tr>
+        <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
+        <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
+        <tr><td><code>/timer on|off</code> · <code>/schedule</code></td><td>Weekly timer on / off; cancel a manual change and go back to the schedule</td></tr>
+        <tr><td><code>/ac</code></td><td>Air cond (bypass): state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
+        <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
+          protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
+          recorded commands: one button per command<br>
+          off timer: 30 min · 1 h · 2 h · 4 h · Cancel</td></tr>
+        <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far, or one line per day for the last 7 days</td></tr>
+        <tr><td><code>/help</code></td><td>This list</td></tr>
+      </table></div>
+      <div class="mut" style="margin-top:6px">Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
+    </div>
+  </div>
+</section>
+
 <!-- ================= ADVANCED ================= -->
 <section class="tab" id="adv">
   <div class="grid">
@@ -533,6 +608,7 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
  if(t=='settings')renderSettings();
  if(t=='energy')loadEnergy();
  if(t=='splits')loadSplits();
+ if(t=='tg')loadTg();
  if(t=='adv'){renderRegs();loadLog()}}
 $('nav').onclick=e=>{if(e.target.dataset.t)show(e.target.dataset.t)};
 
@@ -849,7 +925,7 @@ async function loadConfig(){
   $('timerOn').checked=!!c.tmr.on;$('rev').value=c.tmr.rev;TIMER=c.tmr.d.map(d=>d.map(p=>p.slice()));renderTimer();
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
-  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();loadSplits()}
+  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits()}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}
@@ -1039,6 +1115,48 @@ async function saveEnergy(){const fl=[0],fw=[0];for(let i=1;i<=10;i++){fl.push(+
   done(await call('/api/config',{section:'en',hp:$('evHeatP').value,ep:$('evElP').value,flow:fl.join(','),fanw:fw.join(',')}),'Energy settings saved')}
 setInterval(()=>{if(TAB=='energy'&&!document.hidden)loadEnergy()},60000);
 setInterval(()=>{if(TAB=='adv'&&!document.hidden)loadLog()},5000);
+
+// ---------- telegram ----------
+let TGCH=[],TGREJ=null;   // allowed chats being edited: [id, name] x 3; last rejected chat
+function fillTg(t){if(!t)return;
+  $('tgOn').checked=!!t.on;$('tgTok').value='';$('tgTok').placeholder=t.tok?t.tok+' (saved)':'123456789:AA…';$('tgPoll').value=t.poll;
+  TGCH=[0,1,2].map(i=>t.chats[i]?t.chats[i].slice():['','']);renderTgChats();
+  const e=t.ev,ck=(id,v)=>$(id).checked=!!v;
+  ck('tgEvLink',e.link);ck('tgEvBoot',e.boot);ck('tgEvSens',e.sens);ck('tgEvWall',e.wall);ck('tgEvFrost',e.frost);ck('tgEvHot',e.hot);
+  ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
+  ck('tgRepOn',t.rep.on);$('tgRepAt').value=hm(t.rep.at)}
+function readTgChats(){TGCH.forEach((c,i)=>{if($('tgId'+i)){c[0]=$('tgId'+i).value.trim();c[1]=$('tgNm'+i).value.trim()}})}
+function renderTgChats(){let h='<tr><th>Chat ID</th><th>Name</th><th></th></tr>';
+  TGCH.forEach((c,i)=>h+=`<tr><td><input type="text" id="tgId${i}" value="${esc(c[0])}" style="width:100px" inputmode="numeric"></td>`+
+    `<td><input type="text" id="tgNm${i}" value="${esc(c[1])}" style="width:80px" maxlength="23"></td>`+
+    `<td>${c[0]||c[1]?`<button class="btn" title="Remove" onclick="tgClear(${i})">×</button>`:''}</td></tr>`);
+  $('tgChats').innerHTML=h}
+function tgClear(i){readTgChats();TGCH[i]=['',''];renderTgChats()}
+function tgAdd(){if(!TGREJ)return;const id=TGREJ.id,name=TGREJ.name;readTgChats();if(TGCH.some(c=>c[0]==id)){toast('Already in the list');return}
+  const i=TGCH.findIndex(c=>!c[0]&&!c[1]);if(i<0){toast('All 3 places are used — remove one first');return}
+  TGCH[i]=[id,name];renderTgChats();toast('Added — press Save')}
+async function loadTg(){const s=await get('/api/tg');if(!s||s.st==null)return;
+  const f=$('tgFlag'),ago=a=>a<0?'never':a<=1?'just now':dur(a)+' ago';
+  f.className='flag'+(s.st==2?' on':s.st==3?' err':s.st==1?' warn':'');
+  f.textContent=['disabled','not set up','working','error'][s.st];
+  $('tgOk').textContent=ago(s.ok);
+  $('tgErr').textContent=s.errAgo<0?'none':`${s.err}, ${dur(s.errAgo)} ago`;
+  $('tgUpd').textContent=ago(s.upd);
+  $('tgSent').textContent=`${s.sent} / ${s.q}`;
+  $('tgHeap').textContent=Math.round(s.heap/1024)+' KB';
+  $('tgTestBtn').disabled=s.st<2;
+  const r=$('tgRej');r.style.display=s.rej?'block':'none';
+  if(s.rej)r.innerHTML=`Rejected a message from <b>${esc(s.rej.name)}</b> (chat ID ${esc(s.rej.id)}), ${dur(s.rej.ago)} ago. `+
+    `<button class="btn" onclick="tgAdd()">Add</button>`;TGREJ=s.rej}
+async function saveTg(){readTgChats();
+  const q={section:'tg',on:$('tgOn').checked?1:0,tok:$('tgTok').value.trim(),poll:$('tgPoll').value,
+    link:+$('tgEvLink').checked,boot:+$('tgEvBoot').checked,sens:+$('tgEvSens').checked,sensMin:$('tgSensMin').value,wall:+$('tgEvWall').checked,
+    frost:+$('tgEvFrost').checked,frostT:$('tgFrostT').value,hot:+$('tgEvHot').checked,hotT:$('tgHotT').value,
+    byp:+$('tgEvByp').checked,spl:+$('tgEvSpl').checked,rate:$('tgRate').value,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
+  TGCH.forEach((c,i)=>{q['id'+i]=c[0];q['nm'+i]=c[1]});
+  if(done(await call('/api/config',q),'Telegram saved')){await loadConfig();loadTg()}}
+async function tgTest(){if(done(await call('/api/tg/test'),'Test message sent'))loadTg()}
+setInterval(()=>{if(TAB=='tg'&&!document.hidden)loadTg()},5000);
 
 loadConfig().then(()=>{poll();if(location.hash)show(location.hash.slice(1))});
 </script>
