@@ -155,10 +155,10 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <div class="row mut" style="margin-top:12px">External on/off input <span class="reg">R16</span>: <b id="extIn">--</b></div>
     </div>
     <div class="card">
-      <h3>Air cond <span class="reg">relay 1 · R18 B1</span></h3>
+      <h3>ByPass cond <span class="reg">relay 1 · R18 B1</span></h3>
       <div class="row" style="justify-content:space-between;margin-top:0">
         <div class="big" id="acBig" style="font-size:24px">--</div>
-        <label class="row" style="margin:0;cursor:pointer" title="Turn air cond on or off. The other settings are in Automation.">
+        <label class="row" style="margin:0;cursor:pointer" title="Turn ByPass cond on or off. The other settings are in Automation.">
           <span class="mut" id="acDashLbl">Off</span>
           <span class="switch"><input type="checkbox" id="acDashOn" onchange="acToggle(this)"><span class="slider"></span></span></label>
       </div>
@@ -246,7 +246,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <div class="card">
       <h3>Bypass preview</h3>
       <div id="bpPreview"></div>
-      <div class="bypass-vis">Bypass opens when X ≤ FR (outdoor) &lt; X + Y (manual p.19). Not used when SW4-2 is ON (bypass by dry contact, see Air cond in Automation).</div>
+      <div class="bypass-vis">Bypass opens when X ≤ FR (outdoor) &lt; X + Y (manual p.19). Not used when SW4-2 is ON (bypass by dry contact, see ByPass cond in Automation).</div>
     </div>
     <div class="card">
       <h3>Restricted <span class="reg">R8 / R21</span></h3>
@@ -275,11 +275,11 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     </div>
 
     <div class="card" id="acCard">
-      <h3>Air cond (free cooling by bypass)</h3>
+      <h3>ByPass cond (free cooling by bypass)</h3>
       <div class="row"><label class="switch"><input type="checkbox" id="acOn"><span class="slider"></span></label> <b>Enabled</b></div>
       <div class="row" id="acAutoSt"></div>
       <div class="mut">Closes relay 1 (bypass dry contact) when the room is too warm and the outdoor air is cool enough. Fresh air then goes straight into the rooms past the heat exchanger.
-        Air cond wins over the weekly timer: while cooling is needed, the unit stays on even if the timer says OFF (and is switched on if it is off). When cooling is no longer needed, the timer is in charge again.
+        ByPass cond wins over the weekly timer: while cooling is needed, the unit stays on even if the timer says OFF (and is switched on if it is off). When cooling is no longer needed, the timer is in charge again.
         Turning the unit OFF by hand stops cooling until the next timer ON or a manual ON.</div>
       <table style="margin-top:8px">
         <tr><td>Desired room temperature (RA)</td><td><input type="number" id="acTgtIn" step="1" min="10" max="35"> °C</td></tr>
@@ -408,7 +408,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
     <div class="card">
       <h3>Allowed chats</h3>
-      <div class="mut" style="margin-bottom:6px">Up to 3. Each person sends any message to the bot once; it shows up below as rejected; press Add, then Save.</div>
+      <div class="mut" style="margin-bottom:6px">Up to 10. Each person sends any message to the bot once; it shows up below as rejected; press Add, then Save.</div>
       <table id="tgChats"></table>
       <div class="note warn" id="tgRej" style="display:none"></div>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
@@ -423,7 +423,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><label><input type="checkbox" id="tgEvWall"> Changed on the wall controller</label></td><td></td></tr>
         <tr><td><label><input type="checkbox" id="tgEvFrost"> Frost risk: supply air (SA) below</label></td><td style="white-space:nowrap"><input type="number" id="tgFrostT" step="1" min="-20" max="20"> °C</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvHot"> Hot room: return air (RA) above</label></td><td style="white-space:nowrap"><input type="number" id="tgHotT" step="1" min="15" max="40"> °C</td></tr>
-        <tr><td><label><input type="checkbox" id="tgEvByp"> Air cond (bypass) on / off</label></td><td class="mut">with the reason</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvByp"> ByPass cond on / off</label></td><td class="mut">with the reason</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvSpl"> Split AC switched off by its off timer</label></td><td></td></tr>
         <tr><td>Same event at most once per</td><td style="white-space:nowrap"><input type="number" id="tgRate" min="0" max="240"> min</td></tr>
       </table>
@@ -441,10 +441,11 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <h3>Bot commands</h3>
       <div style="overflow-x:auto"><table>
         <tr><th>Command</th><th>What it does</th></tr>
-        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, air cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Air cond · Back to schedule · Refresh</td></tr>
+        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
+        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · ByPass cond · Split ACs · Refresh</td></tr>
         <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
-        <tr><td><code>/ac</code></td><td>Air cond (bypass): state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
+        <tr><td><code>/bypass</code></td><td>ByPass cond: state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
         <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
           protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
           recorded commands: one button per command<br>
@@ -452,7 +453,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far, or one line per day for the last 7 days</td></tr>
         <tr><td><code>/help</code></td><td>This list</td></tr>
       </table></div>
-      <div class="mut" style="margin-top:6px">Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
+      <div class="mut" style="margin-top:6px">The commands are also in Telegram's <b>Menu</b> button next to the text field, so nothing has to be typed. Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
     </div>
   </div>
 </section>
@@ -661,7 +662,7 @@ const deg=v=>`${fT(v)}<span class="unit"> °C</span>`;
 function renderDash(){
   $('tRA').innerHTML=deg(temp(12));$('tOA').innerHTML=deg(temp(13));$('tSA').innerHTML=deg(temp(14));$('tFR').innerHTML=deg(temp(15));
   $('pwr').classList.toggle('on',unitOn());$('pwrTxt').textContent=R[9]==null?'--':unitOn()?'ON':'OFF';
-  $('modeTxt').textContent='Speed: '+(S.rule.on?'temperature rules'+(S.rule.act>=0?` (rule ${S.rule.act+1})`:''):'manual')+(S.tmr.on?' · timer on':'')+(S.ac&&S.ac.st==2?' · air cond cooling':'');
+  $('modeTxt').textContent='Speed: '+(S.rule.on?'temperature rules'+(S.rule.act>=0?` (rule ${S.rule.act+1})`:''):'manual')+(S.tmr.on?' · timer on':'')+(S.ac&&S.ac.st==2?' · ByPass cond cooling':'');
   $('extIn').textContent=R[16]==null?'--':R[16]?'closed':'open';
   renderFans();
   const b=R[18];
@@ -683,7 +684,7 @@ function renderDash(){
   renderAcDash();
 }
 
-// ---------- air cond status (Dashboard card + Automation card) ----------
+// ---------- ByPass cond status (Dashboard card + Automation card) ----------
 const AC_ST=['Off','Waiting','Cooling','Blocked'],AC_CLS=['','','on','err'];
 function acStatus(){const a=S.ac;if(!a)return null;
   let warn='';
@@ -691,11 +692,11 @@ function acStatus(){const a=S.ac;if(!a)return null;
   if(a.relay&&a.ago>=60&&R[18]!=null&&!(R[18]&2))warn='Relay 1 is closed but the unit does not report the bypass open (R18 B1). Check SW4-2 and the wiring.';
   if(!a.relay&&a.ago>=60&&R[18]!=null&&(R[18]&2))warn='The unit reports the bypass open although relay 1 is open (automatic bypass? check SW4-2).';
   return{txt:AC_ST[a.st]||'--',cls:AC_CLS[a.st]||'',why:a.why,warn}}
-// Dashboard toggle: saves the stored air cond settings with only "on" changed
+// Dashboard toggle: saves the stored ByPass cond settings with only "on" changed
 async function acToggle(el){const a=CFG&&CFG.ac;if(!a){el.checked=!el.checked;return}
   el.disabled=true;
   const ok=done(await call('/api/config',{section:'ac',on:el.checked?1:0,tgt:a.tgt,d:a.d,hyst:a.hyst,hold:a.hold,hrs:a.hrs,from:a.from,to:a.to}),
-    el.checked?'Air cond enabled':'Air cond disabled');
+    el.checked?'ByPass cond enabled':'ByPass cond disabled');
   el.disabled=false;
   if(ok){a.on=el.checked?1:0;$('acOn').checked=el.checked;await refreshState()}else el.checked=!el.checked}
 function renderAcDash(){const s=acStatus();if(!s)return;const a=S.ac;
@@ -820,7 +821,7 @@ function renderSplits(){if(!SPL)return;
   if(document.activeElement&&$('splGrid').contains(document.activeElement)&&document.activeElement.matches('input[type=text],input[type=time],select'))return;
   $('splGrid').innerHTML=SPL.list.map(splCard).join('');
   $('splAddBtn').disabled=!SPL.free.length;
-  $('splFree').textContent=SPL.free.length?`Free relays: ${SPL.free.join(', ')}`:'All relays are in use'+(SPL.acRelay?' (relay 1 is used by air cond)':'')}
+  $('splFree').textContent=SPL.free.length?`Free relays: ${SPL.free.join(', ')}`:'All relays are in use'+(SPL.acRelay?' (relay 1 is used by ByPass cond)':'')}
 function splCard(u){const id=u.id,s=u.st,on=u.kind==1&&!!s.on,dis=on?'':'disabled';
   let h=`<div class="card"><h3>${esc(u.name)} <span class="reg">relay ${u.relay}${u.kind==1?' · '+esc(u.proto):u.kind==2?' · recorded':''}</span></h3>`;
   if(!u.kind)h+=`<div class="note warn" style="margin-top:0">IR not set up. Open Settings below and scan the remote, or copy the IR settings from another air conditioner.</div>`;
@@ -929,7 +930,7 @@ function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}
   if(done(await call('/api/config',{section:'ac',on:$('acOn').checked?1:0,tgt:Math.round($('acTgtIn').value),d:Math.round($('acD').value),hyst:Math.round($('acHyst').value),
-    hold:Math.round($('acHold').value),hrs:$('acHrs').checked?1:0,from:toMin($('acFrom').value),to:toMin($('acTo').value)}),'Air cond saved'))loadConfig()}
+    hold:Math.round($('acHold').value),hrs:$('acHrs').checked?1:0,from:toMin($('acFrom').value),to:toMin($('acTo').value)}),'ByPass cond saved'))loadConfig()}
 async function saveLink(){
   if(!confirm('Apply new link settings? Wrong values stop communication with the unit.'))return;
   if(done(await call('/api/config',{section:'link',addr:$('lAddr').value,baud:$('lBaud').value,fmt:$('lFmt').value,
@@ -1116,24 +1117,29 @@ setInterval(()=>{if(TAB=='energy'&&!document.hidden)loadEnergy()},60000);
 setInterval(()=>{if(TAB=='adv'&&!document.hidden)loadLog()},5000);
 
 // ---------- telegram ----------
-let TGCH=[],TGREJ=null;   // allowed chats being edited: [id, name] x 3; last rejected chat
+const TGMAX=10;
+let TGCH=[],TGREJ=null;   // allowed chats being edited: [id, name], up to TGMAX; last rejected chat
 function fillTg(t){if(!t)return;
   $('tgOn').checked=!!t.on;$('tgTok').value='';$('tgTok').placeholder=t.tok?t.tok+' (saved)':'123456789:AA…';$('tgPoll').value=t.poll;
-  TGCH=[0,1,2].map(i=>t.chats[i]?t.chats[i].slice():['','']);renderTgChats();
+  TGCH=t.chats.map(c=>c.slice());renderTgChats();
   const e=t.ev,ck=(id,v)=>$(id).checked=!!v;
   ck('tgEvLink',e.link);ck('tgEvBoot',e.boot);ck('tgEvSens',e.sens);ck('tgEvWall',e.wall);ck('tgEvFrost',e.frost);ck('tgEvHot',e.hot);
   ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
   ck('tgRepOn',t.rep.on);$('tgRepAt').value=hm(t.rep.at)}
-function readTgChats(){TGCH.forEach((c,i)=>{if($('tgId'+i)){c[0]=$('tgId'+i).value.trim();c[1]=$('tgNm'+i).value.trim()}})}
-function renderTgChats(){let h='<tr><th>Chat ID</th><th>Name</th><th></th></tr>';
-  TGCH.forEach((c,i)=>h+=`<tr><td><input type="text" id="tgId${i}" value="${esc(c[0])}" style="width:100px" inputmode="numeric"></td>`+
+// Rows: the listed chats plus one empty row for typing an ID by hand (while there is room)
+function readTgChats(){const r=[];for(let i=0;$('tgId'+i);i++){const id=$('tgId'+i).value.trim(),nm=$('tgNm'+i).value.trim();
+  if(i<TGCH.length||id||nm)r.push([id,nm])}TGCH=r}
+function renderTgChats(){const rows=TGCH.length<TGMAX?TGCH.concat([['','']]):TGCH;
+  let h=`<tr><th>Chat ID</th><th>Name</th><th class="mut" style="font-weight:normal">${TGCH.length} / ${TGMAX}</th></tr>`;
+  rows.forEach((c,i)=>h+=`<tr><td><input type="text" id="tgId${i}" value="${esc(c[0])}" style="width:100px" inputmode="numeric"${i<TGCH.length?'':' placeholder="add by ID"'}></td>`+
     `<td><input type="text" id="tgNm${i}" value="${esc(c[1])}" style="width:80px" maxlength="23"></td>`+
-    `<td>${c[0]||c[1]?`<button class="btn" title="Remove" onclick="tgClear(${i})">×</button>`:''}</td></tr>`);
+    `<td>${i<TGCH.length?`<button class="btn" title="Remove" onclick="tgClear(${i})">×</button>`:''}</td></tr>`);
   $('tgChats').innerHTML=h}
-function tgClear(i){readTgChats();TGCH[i]=['',''];renderTgChats()}
-function tgAdd(){if(!TGREJ)return;const id=TGREJ.id,name=TGREJ.name;readTgChats();if(TGCH.some(c=>c[0]==id)){toast('Already in the list');return}
-  const i=TGCH.findIndex(c=>!c[0]&&!c[1]);if(i<0){toast('All 3 places are used — remove one first');return}
-  TGCH[i]=[id,name];renderTgChats();toast('Added — press Save')}
+function tgClear(i){readTgChats();TGCH.splice(i,1);renderTgChats()}
+function tgAdd(){if(!TGREJ)return;const id=TGREJ.id,name=TGREJ.name;readTgChats();TGCH=TGCH.filter(c=>c[0]||c[1]);
+  if(TGCH.some(c=>c[0]==id)){toast('Already in the list');return}
+  if(TGCH.length>=TGMAX){toast(`All ${TGMAX} places are used — remove one first`);return}
+  TGCH.push([id,name]);renderTgChats();toast('Added — press Save')}
 async function loadTg(){const s=await get('/api/tg');if(!s||s.st==null)return;
   const f=$('tgFlag'),ago=a=>a<0?'never':a<=1?'just now':dur(a)+' ago';
   f.className='flag'+(s.st==2?' on':s.st==3?' err':s.st==1?' warn':'');

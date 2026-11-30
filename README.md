@@ -33,8 +33,9 @@ arduino-cli monitor -p COMx -c baudrate=115200
 2. Web UI → **Telegram** tab: paste the token, switch it on, Save.
 3. Send any message to your bot. It shows up under **Allowed chats** as rejected; press **Add**, then **Save**.
 4. Press **Send test message**.
+5. Optional: send `/setuserpic` to BotFather and upload `docs/bot_avatar.png` as the bot photo.
 
-Only the listed chats get answers; everyone else is ignored.
+Up to 10 chats (people or groups) can be allowed. Only the listed chats get answers; everyone else is ignored.
 
 # Remote access (from outside the home network)
 The web UI has no login and no HTTPS. Anyone who reaches it can switch the unit, change the timer and rules, toggle the relays and write raw Modbus registers (`/api/raw`, `/api/addr`). **Do not port-forward the router to `192.168.1.200`.** Basic auth on the ESP32 would not help, because the password would travel in plain text. TLS on the ESP32 is slow and needs certificates on the device.
@@ -49,7 +50,7 @@ The planned Telegram bot follows the same rule: the ESP32 only makes outgoing co
 
 # Plans to develop the app
 
-1. by pass as air cond.
+1. by pass as ByPass cond.
 2. control air conditioners over IR — done (Split ACs tab, up to 8, one per relay)
 3. vent for basement
 4. connect to Telegram bot

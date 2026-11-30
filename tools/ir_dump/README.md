@@ -35,7 +35,7 @@ The HKL-EA8 has an IR receiver on **GPIO33** and an IR sender on **GPIO32**
 
 ## How the firmware will send
 
-The ACs are reached through board relays 2–5 (relay 1 is used by air cond),
+The ACs are reached through board relays 2–5 (relay 1 is used by ByPass cond),
 one relay per AC. To send to one AC: close its relay, wait about 30 ms for the
 contacts to settle, send the full state on GPIO32, open the relay. Only one
 relay is closed at a time.

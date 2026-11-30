@@ -5,7 +5,7 @@
 // Web UI: http://192.168.1.200/
 //   Dashboard     - temperatures, power, fan speeds, status and error bits
 //   Unit settings - bypass, defrost, CO2 setpoint (registers 2..7), Modbus address
-//   Automation    - auto-restart after power loss, air cond (free cooling by bypass, relay 1),
+//   Automation    - auto-restart after power loss, ByPass cond (free cooling by bypass, relay 1),
 //                   fan rules by temperature, weekly timer
 //   Split ACs     - air conditioners over IR (one relay each), in-app remote scan, off timer
 //   Energy        - heat kept / lost, history charts, CSV, clear history
@@ -120,7 +120,7 @@ struct Config {
 
 struct Desired { uint8_t valid, on, sup, exh; };
 
-// Air cond (free cooling): relay 1 drives the unit's manual-bypass dry contact (SW4-2 = ON).
+// ByPass cond (free cooling): relay 1 drives the unit's manual-bypass dry contact (SW4-2 = ON).
 // Stored under its own NVS key "ac", so adding it did not change the Config layout.
 const uint32_t AC_MAGIC = 0x41433031;   // "AC01"
 struct AcCfg {
@@ -150,19 +150,22 @@ struct SplitRun { uint32_t txMs, offAtMs, dirtyMs; int8_t last; bool tx, offSet,
 struct ScanRes { bool known = false; int16_t proto = -1, model = -1; uint16_t bits = 0; String desc; std::vector<uint16_t> raw; };
 
 // Telegram bot. Own NVS key "tg", so cfg is untouched. The token never leaves the controller (GET shows it masked).
-const uint32_t TG_MAGIC = 0x54473031;   // "TG01"
-const int TG_CHATS = 3, TG_TOK = 64, TG_NAME = 48, TG_QN = 8;
-struct TgCfg {
+const uint32_t TG_MAGIC = 0x54473032;   // "TG02" (10 chats); "TG01" had 3 and is migrated on load
+const uint32_t TG_MAGIC1 = 0x54473031;
+const int TG_CHATS = 10, TG_TOK = 64, TG_NAME = 48, TG_QN = 16;   // queue fits one message to every chat plus replies
+template <int N> struct TgCfgT {
   uint32_t magic;
   uint8_t on, poll;                // enabled; getUpdates interval (s)
   char tok[TG_TOK];
-  int64_t chat[TG_CHATS];          // allowed chat IDs (negative for groups), 0 = empty slot
-  char name[TG_CHATS][TG_NAME];    // used in replies and log lines (UTF-8)
+  int64_t chat[N];                 // allowed chat IDs (negative for groups), 0 = empty slot
+  char name[N][TG_NAME];           // used in replies and log lines (UTF-8)
   uint8_t evLink, evBoot, evSens, evWall, evFrost, evHot, evByp, evSpl;   // notifications on/off
   uint8_t sensMin, rate;           // sensor error after N min; the same event at most once per N min (0 = no limit)
   int8_t frostT, hotT;             // SA below / RA above, °C
   uint8_t repOn; uint16_t repAt;   // daily summary; minutes of the day
 };
+typedef TgCfgT<TG_CHATS> TgCfg;
+typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migration
 struct TgMsg { int64_t chat; String text; };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
@@ -229,7 +232,7 @@ const int AC_RELAY = 0;                      // board relay 1
 AcCfg ac;
 uint8_t acSt = 0;                            // 0 off, 1 waiting, 2 cooling, 3 blocked
 String acWhy = "disabled";
-bool acManOff = false, acTurnedOn = false;   // unit switched off by hand; air cond switched the unit on
+bool acManOff = false, acTurnedOn = false;   // unit switched off by hand; ByPass cond switched the unit on
 uint32_t acSinceMs = 0, acSwitchMs = 0;      // last relay change (for the UI / for the hold time)
 
 IRac irac(IR_TX_PIN);
@@ -376,8 +379,26 @@ void loadConfig() {
   if (prefs.getBytesLength("des") == sizeof des) prefs.getBytes("des", &des, sizeof des);
   if (prefs.getBytesLength("ac") == sizeof ac) prefs.getBytes("ac", &ac, sizeof ac);
   if (ac.magic != AC_MAGIC) ac = {AC_MAGIC, 0, 0, 23, 2, 1, 5, 1320, 480};
-  if (prefs.getBytesLength("tg") == sizeof tg) prefs.getBytes("tg", &tg, sizeof tg);
+  size_t tgLen = prefs.getBytesLength("tg");
+  if (tgLen == sizeof tg) prefs.getBytes("tg", &tg, sizeof tg);
+  else if (tgLen == sizeof(TgCfg1)) tgMigrate1();
   if (tg.magic != TG_MAGIC) tgDefaults();
+}
+
+// "TG01" (3 chats) -> "TG02" (10 chats): same fields, longer chat lists
+void tgMigrate1() {
+  TgCfg1 o;
+  prefs.getBytes("tg", &o, sizeof o);
+  if (o.magic != TG_MAGIC1) return;
+  memset(&tg, 0, sizeof tg);
+  tg.magic = TG_MAGIC; tg.on = o.on; tg.poll = o.poll;
+  memcpy(tg.tok, o.tok, sizeof tg.tok);
+  for (int i = 0; i < 3; i++) { tg.chat[i] = o.chat[i]; memcpy(tg.name[i], o.name[i], TG_NAME); }
+  tg.evLink = o.evLink; tg.evBoot = o.evBoot; tg.evSens = o.evSens; tg.evWall = o.evWall;
+  tg.evFrost = o.evFrost; tg.evHot = o.evHot; tg.evByp = o.evByp; tg.evSpl = o.evSpl;
+  tg.sensMin = o.sensMin; tg.rate = o.rate; tg.frostT = o.frostT; tg.hotT = o.hotT;
+  tg.repOn = o.repOn; tg.repAt = o.repAt;
+  saveTg();
 }
 
 void tgDefaults() {
@@ -561,7 +582,7 @@ void adoptState() {
   bool powerChanged = on != des.on;
   if (on && s >= 0 && e >= 0) setDesired(on, s, e); else setDesired(on, -1, -1);
   manualMs = millis();
-  if (powerChanged) acManOff = !on;   // switched off on the wall controller: air cond waits like after a manual OFF
+  if (powerChanged) acManOff = !on;   // switched off on the wall controller: ByPass cond waits like after a manual OFF
   addLog("Changed on the unit: %s S%d / E%d", on ? "ON" : "OFF", s, e);
 }
 
@@ -628,7 +649,7 @@ bool timerSwitch(bool on, const char *src) {
     if (ok && !cfg.rulesOn && des.valid && (supLvl() != des.sup || exhLvl() != des.exh))
       ok = setSpeeds(des.sup, des.exh, src);
   } else if (ac.on && relayState[AC_RELAY]) {
-    addLog("%s OFF skipped: air cond is cooling", src);   // air cond wins over the timer; acStop hands back when done
+    addLog("%s OFF skipped: ByPass cond is cooling", src);   // ByPass cond wins over the timer; acStop hands back when done
   } else if (unitOn() || !regOk[R_POWER]) {
     ok = setPower(false, src);
   }
@@ -637,7 +658,7 @@ bool timerSwitch(bool on, const char *src) {
   time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
   char b[110];
   snprintf(b, sizeof b, "%02d:%02d %s %s%s%s", tm.tm_hour, tm.tm_min, src, on ? "ON" : "OFF",
-           kept ? " (kept on: air cond cooling)" : "", ok ? "" : (" failed: " + mbLastErr).c_str());
+           kept ? " (kept on: ByPass cond cooling)" : "", ok ? "" : (" failed: " + mbLastErr).c_str());
   timerLast = b;
   if (!ok) addLog("%s", b);
   return ok;
@@ -686,7 +707,7 @@ void timerTick() {
   }
 }
 
-// ============================================================ air cond (free cooling by bypass)
+// ============================================================ ByPass cond (free cooling by bypass)
 // ON:  RA > desired and FR <= RA - delta.  OFF: RA <= desired - hyst or FR > RA - delta + hyst.
 // While cooling, the timer cannot switch the unit off; when cooling ends, the timer is in charge again.
 void setRelay(int ch, bool on) {
@@ -707,31 +728,31 @@ void acStop(uint8_t st, const String &why, const char *src) {
   if (!relayState[AC_RELAY]) return;
   acRelay(false, src);
   bool off = cfg.timerOn && timeValid() ? !timerWants() : acTurnedOn;   // timer says OFF, or undo our own switch-on
-  if (linkOk && off && unitOn()) setPower(false, "Air cond done");
+  if (linkOk && off && unitOn()) setPower(false, "ByPass cond done");
   acTurnedOn = false;
 }
 
 void acTick() {
   if (!ac.on) {   // only once when it gets disabled; afterwards relay 1 is free for the Relays page
-    if (acSt != 0) acStop(0, "disabled", "Air cond disabled");
+    if (acSt != 0) acStop(0, "disabled", "ByPass cond disabled");
     return;
   }
-  if (!linkOk) { acStop(3, "no link to the unit", "Air cond: link lost"); return; }
+  if (!linkOk) { acStop(3, "no link to the unit", "ByPass cond: link lost"); return; }
   if (restorePending) return;
   float ra = tempOf(R_RA), fr = tempOf(R_FR);
   if (isnan(ra) || isnan(fr) || (regOk[R_ERR] && (regs[R_ERR] & (ERR_OUT | ERR_ROOM)))) {
-    acStop(3, "temperature sensor error (R20)", "Air cond: sensor error"); return;
+    acStop(3, "temperature sensor error (R20)", "ByPass cond: sensor error"); return;
   }
-  if (acManOff) { acStop(1, "unit switched off by hand, waits for the next timer ON or a manual ON", "Air cond"); return; }
+  if (acManOff) { acStop(1, "unit switched off by hand, waits for the next timer ON or a manual ON", "ByPass cond"); return; }
   if (ac.hrs) {
-    if (!timeValid()) { acStop(1, "time not synced (allowed hours are set)", "Air cond"); return; }
+    if (!timeValid()) { acStop(1, "time not synced (allowed hours are set)", "ByPass cond"); return; }
     time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
     int m = tm.tm_hour * 60 + tm.tm_min;
     bool in = ac.from < ac.to ? (m >= ac.from && m < ac.to) : (m >= ac.from || m < ac.to);
     if (!in) {
       char b[60];
       snprintf(b, sizeof b, "outside allowed hours %02d:%02d–%02d:%02d", ac.from / 60, ac.from % 60, ac.to / 60, ac.to % 60);
-      acStop(1, b, "Air cond: end of allowed hours"); return;
+      acStop(1, b, "ByPass cond: end of allowed hours"); return;
     }
   }
   bool cooling = relayState[AC_RELAY];
@@ -749,12 +770,12 @@ void acTick() {
   }
   if (need && !cooling) {
     if (!unitOn()) {
-      if (!setPower(true, "Air cond")) { acSt = 3; acWhy = "cannot switch the unit on: " + mbLastErr; return; }
+      if (!setPower(true, "ByPass cond")) { acSt = 3; acWhy = "cannot switch the unit on: " + mbLastErr; return; }
       acTurnedOn = true;
     }
-    acRelay(true, "Air cond");
+    acRelay(true, "ByPass cond");
   } else if (!need && cooling) {
-    acStop(1, why, "Air cond");
+    acStop(1, why, "ByPass cond");
   }
   acSt = need ? 2 : 1; acWhy = why;
 }
@@ -769,7 +790,7 @@ int splOfRelay(int ch) {   // ch 0..7 -> AC index or -1
   return -1;
 }
 
-// relay 1..8 used by air cond or by another AC
+// relay 1..8 used by ByPass cond or by another AC
 bool relayTaken(int relay, int except) {
   if (relay == AC_RELAY + 1 && ac.on) return true;
   int i = splOfRelay(relay - 1);
@@ -1846,7 +1867,7 @@ void handleConfigSet() {
     if (a.on && s >= 0) { sendErr(String("relay 1 is used by split AC ") + spl[s].name); return; }
     ac = a;
     saveAc();
-    addLog("Air cond saved (%s, desired %d °C, delta %d °C)", ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
+    addLog("ByPass cond saved (%s, desired %d °C, delta %d °C)", ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
     acTick();
     sendOk();
     return;
@@ -1990,7 +2011,7 @@ void handleSplitCfg() {
   bool add = id < 0;
   if (!add && (id >= SPL_MAX || !splUsed(id))) { sendErr("no such AC"); return; }
   if (relayTaken(relay, add ? -1 : id)) {
-    sendErr("relay " + String(relay) + " is in use" + (relay == AC_RELAY + 1 && ac.on ? " by air cond" : ""));
+    sendErr("relay " + String(relay) + " is in use" + (relay == AC_RELAY + 1 && ac.on ? " by ByPass cond" : ""));
     return;
   }
   if (add) {
@@ -2358,7 +2379,7 @@ void handleRelays() {
   for (int ch = 0; ch < 8; ch++) {
     page += "<p>Relay " + String(ch + 1) + " — <b>" + (relayState[ch] ? "ON" : "OFF") + "</b> &nbsp; ";
     int s = splOfRelay(ch);
-    if (ch == AC_RELAY && ac.on) page += "<i>controlled by air cond (Automation tab)</i></p>";
+    if (ch == AC_RELAY && ac.on) page += "<i>controlled by ByPass cond (Automation tab)</i></p>";
     else if (s >= 0) page += "<i>IR for split AC " + String(spl[s].name) + " (Split ACs tab)</i></p>";
     else page += "<a href='/relay?ch=" + String(ch) + "&state=1'>ON</a> &nbsp; "
                  "<a href='/relay?ch=" + String(ch) + "&state=0'>OFF</a></p>";
@@ -2373,7 +2394,7 @@ void handleRelay() {
     server.send(400, "text/plain", "Invalid relay channel or state");
     return;
   }
-  if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by air cond. Disable air cond in Automation first."); return; }
+  if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by ByPass cond. Disable ByPass cond in Automation first."); return; }
   if (splOfRelay(ch) >= 0) { server.send(409, "text/plain", "This relay carries the IR signal of a split AC. Change it on the Split ACs tab."); return; }
   setRelay(ch, state == 1);
   server.sendHeader("Location", "/relays");

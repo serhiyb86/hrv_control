@@ -110,7 +110,7 @@ RX: 0E 03 28 00 03 00 1E 00 2E 00 0A 00 66 00 0E 00 01 00 08 00 08 00 38 00 34 0
 
 Codes 1, 4, 6 and 7 are not listed.
 
-**Bypass logic (p.19):** the bypass opens when X ≤ outdoor temperature (FR) < X + Y. With the defaults, that is 19–22 °C. With SW4-2 = ON the bypass is driven by the dry contact instead; the controller uses board relay 1 for that (air cond mode).
+**Bypass logic (p.19):** the bypass opens when X ≤ outdoor temperature (FR) < X + Y. With the defaults, that is 19–22 °C. With SW4-2 = ON the bypass is driven by the dry contact instead; the controller uses board relay 1 for that (ByPass cond mode).
 
 ---
 
