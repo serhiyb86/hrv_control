@@ -444,7 +444,6 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, air cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Air cond · Back to schedule · Refresh</td></tr>
         <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
-        <tr><td><code>/timer on|off</code> · <code>/schedule</code></td><td>Weekly timer on / off; cancel a manual change and go back to the schedule</td></tr>
         <tr><td><code>/ac</code></td><td>Air cond (bypass): state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
         <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
           protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
