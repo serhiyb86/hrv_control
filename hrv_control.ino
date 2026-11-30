@@ -166,7 +166,10 @@ template <int N> struct TgCfgT {
 };
 typedef TgCfgT<TG_CHATS> TgCfg;
 typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migration
-struct TgMsg { int64_t chat; String text; };
+// Outgoing request. kind 0 sendMessage, 1 editMessageText (msgId), 2 answerCallbackQuery (cbId, text = toast),
+// 3 setMyCommands (text = JSON body). kb = inline keyboard rows (JSON array), empty for none.
+struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; };
+struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a chat (kind 1), sent with [Send]
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -258,6 +261,9 @@ bool tgFresh = true, tgHeapLogged = false;   // tgFresh: after boot / token chan
 int64_t tgOffset = 0;
 TgMsg tgQ[TG_QN]; int tgQHead = 0, tgQLen = 0;
 int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that wrote but is not allowed (RAM only)
+bool tgCmdsDue = true;                       // register the command list (Menu button) after boot / token change
+uint32_t tgActiveMs = 0;                     // last update received: poll every second for a minute after it
+TgPend tgPend[TG_CHATS];
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -780,6 +786,20 @@ void acTick() {
   acSt = need ? 2 : 1; acWhy = why;
 }
 
+// Checks and stores new ByPass cond settings (web and Telegram). Returns an error text, empty when saved.
+String acApply(AcCfg a, const char *src) {
+  a.tgt = constrain(a.tgt, 10, 35); a.d = constrain(a.d, 0, 15); a.hyst = constrain(a.hyst, 0, 5);
+  a.hold = constrain(a.hold, 0, 240); a.from %= 1440; a.to %= 1440;
+  if (a.hrs && a.from == a.to) return "start and end time must differ";
+  int s = splOfRelay(AC_RELAY);
+  if (a.on && s >= 0) return String("relay 1 is used by split AC ") + spl[s].name;
+  ac = a;
+  saveAc();
+  addLog("%s: ByPass cond saved (%s, desired %d °C, delta %d °C)", src, ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
+  acTick();
+  return "";
+}
+
 // ============================================================ split ACs (IR)
 // To send to one AC: close its relay, wait for the contacts, send on the IR output, open the relay.
 // Only one relay is closed at a time. A send blocks for about 100-300 ms.
@@ -889,6 +909,20 @@ bool splSendCmd(int i, int c, const char *src) {
   if (c == u.offCmd) splRun[i].offSet = false;
   addLog("%s: IR %s (relay %u): \"%s\"", src, u.name, u.relay, u.cmd[c]);
   return true;
+}
+
+// Off timer (web and Telegram). It needs something to send: kind 1 must be on, kind 2 needs the off command.
+String splOffCheck(int i) {
+  const SplitUnit &u = spl[i];
+  if (u.kind == 1) return u.st.on ? "" : "the AC is off";
+  if (u.kind == 2) return u.offCmd >= 0 ? "" : "set the off command first";
+  return "IR not set up";
+}
+void splOffTimer(int i, uint32_t sec, const char *src) {   // sec 0 cancels
+  SplitRun &r = splRun[i];
+  if (!sec) { r.offSet = false; addLog("%s: split AC %s: off timer cancelled", src, spl[i].name); return; }
+  r.offSet = true; r.offAtMs = millis() + sec * 1000UL;
+  addLog("%s: split AC %s: off timer in %lu min", src, spl[i].name, (unsigned long)((sec + 59) / 60));
 }
 
 // off timer and delayed saving of the sent state
@@ -1094,12 +1128,18 @@ String tgMasked() {
   return (c > 0 ? t.substring(0, c) : String("")) + ":…" + t.substring(t.length() > 4 ? t.length() - 4 : 0);
 }
 
-void tgQueue(int64_t chat, const String &text) {   // never sends inline; tgTick sends one message per pass
-  if (tgQLen == TG_QN) { tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }   // full: drop the oldest
-  tgQ[(tgQHead + tgQLen) % TG_QN] = {chat, text};
+// Never sends inline; tgTick sends one request per loop pass. Full: drops the oldest.
+void tgPush(const TgMsg &m) {
+  if (tgQLen == TG_QN) { tgQ[tgQHead] = TgMsg(); tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }
+  tgQ[(tgQHead + tgQLen) % TG_QN] = m;
   tgQLen++;
 }
+void tgQueue(int64_t chat, const String &text) { tgPush({chat, 0, 0, text, "", ""}); }
 void tgQueueAll(const String &text) { for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i]) tgQueue(tg.chat[i], text); }
+void tgScreenOut(int64_t chat, int32_t msgId, const String &text, const String &kb) {   // msgId 0 = new message, else edit it
+  tgPush({chat, msgId, (uint8_t)(msgId ? 1 : 0), text, kb.length() ? "[" + kb + "]" : String(""), ""});
+}
+void tgAnswer(const String &cbId, const String &toast) { tgPush({0, 0, 2, toast, "", cbId}); }
 
 // ---- HTTPS
 void tgFail(const String &e) {
@@ -1131,11 +1171,10 @@ int tgApi(const char *method, const String &query, const String &body, String &r
   return code;
 }
 
+void tgGood() { tgSt = 2; tgOkMs = millis(); tgBackoff = 0; }
+
 bool tgReplyOk(int code, const String &r, const char *what) {
-  if (code == 200 && jTrue(r, jKey(r, 0, "ok"))) {
-    tgSt = 2; tgOkMs = millis(); tgBackoff = 0;
-    return true;
-  }
+  if (code == 200 && jTrue(r, jKey(r, 0, "ok"))) { tgGood(); return true; }
   String e = String(what) + ": " + (code < 0 ? HTTPClient::errorToString(code) : "HTTP " + String(code));
   String d = jStr(r, jKey(r, 0, "description"));
   if (d.length()) e += " (" + utf8Cut(d, 80) + ")";
@@ -1145,33 +1184,432 @@ bool tgReplyOk(int code, const String &r, const char *what) {
 
 void tgSendNext() {
   TgMsg &m = tgQ[tgQHead];
-  String r, body = "{\"chat_id\":" + i64s(m.chat) + ",\"text\":\"" + tgEsc(m.text) + "\"}";
-  int code = tgApi("sendMessage", "", body, r);
-  bool ok = tgReplyOk(code, r, "send");
-  if (ok) tgSent++;
-  // drop it when sent, or when Telegram refuses it for good (chat not found, bot blocked); retry network errors and 429/5xx
-  if (ok || (code >= 400 && code < 500 && code != 429)) { m.text = String(); tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }
+  const char *method;
+  String body;
+  if (m.kind == 2) {
+    method = "answerCallbackQuery";
+    body = "{\"callback_query_id\":\"" + tgEsc(m.cbId) + "\"";
+    if (m.text.length()) body += ",\"text\":\"" + tgEsc(m.text) + "\"";
+    body += "}";
+  } else if (m.kind == 3) {
+    method = "setMyCommands"; body = m.text;
+  } else {
+    method = m.kind == 1 ? "editMessageText" : "sendMessage";
+    body = "{\"chat_id\":" + i64s(m.chat);
+    if (m.kind == 1) body += ",\"message_id\":" + String(m.msgId);
+    body += ",\"text\":\"" + tgEsc(m.text) + "\"";
+    if (m.kb.length()) body += ",\"reply_markup\":{\"inline_keyboard\":" + m.kb + "}";
+    body += "}";
+  }
+  String r;
+  int code = tgApi(method, "", body, r);
+  bool drop;
+  if (code == 400 || code == 403) {
+    // Refused for good (message not modified, button too old, chat not found, bot blocked): the connection is fine
+    String d = jStr(r, jKey(r, 0, "description"));
+    if (d.indexOf("not modified") < 0 && d.indexOf("too old") < 0) addLog("Telegram: %s refused: %s", method, utf8Cut(d, 80).c_str());
+    tgGood();
+    drop = true;
+  } else {
+    bool ok = tgReplyOk(code, r, method);
+    if (ok && m.kind < 2) tgSent++;
+    if (ok && m.kind == 3) addLog("Telegram: command menu registered");
+    drop = ok || (code >= 400 && code < 500 && code != 429);   // retry network errors, 429 and 5xx
+  }
+  if (drop) { m = TgMsg(); tgQHead = (tgQHead + 1) % TG_QN; tgQLen--; }
+}
+
+// The Menu button next to the text field
+void tgRegisterCommands() {
+  static const char *const C[][2] = {
+    {"menu", "Main menu"}, {"status", "Unit state, temperatures, ByPass cond, split ACs"},
+    {"on", "Switch the unit on"}, {"off", "Switch the unit off"}, {"speed", "Fan speed: /speed 5 or /speed 5 4"},
+    {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"},
+    {"today", "Energy report for today"}, {"week", "Energy report for the last 7 days"}, {"help", "List of commands"}};
+  String b = "{\"commands\":[";
+  for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
+    if (i) b += ',';
+    b += "{\"command\":\""; b += C[i][0]; b += "\",\"description\":\""; b += C[i][1]; b += "\"}";
+  }
+  b += "]}";
+  tgPush({0, 0, 3, b, "", ""});
+}
+
+// ---- screens. Every screen is one message: text plus buttons; buttons edit the same message.
+String tgB(const String &label, const String &data) { return "{\"text\":\"" + tgEsc(label) + "\",\"callback_data\":\"" + data + "\"}"; }
+void kbRow(String &kb, const String &buttons) { if (kb.length()) kb += ','; kb += '['; kb += buttons; kb += ']'; }
+
+String tgTemp(int r) { float v = tempOf(r); return isnan(v) ? String("—") : String((int)lroundf(v)) + " °C"; }
+String tgLvl(int l) { return l < 0 ? String("—") : String(l); }
+String tgDur(uint32_t sec) {
+  uint32_t m = (sec + 59) / 60;
+  if (m < 60) return String(m) + " min";
+  return String(m / 60) + " h" + (m % 60 ? " " + String(m % 60) + " min" : String(""));
+}
+String tgHm(int mod) { char b[8]; snprintf(b, sizeof b, "%02d:%02d", mod / 60 % 24, mod % 60); return b; }
+const char *const TG_DAY[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+// Next weekly-timer switch: minutes from now (-1 none); on = what it switches to
+int timerNext(bool &on) {
+  time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+  int mod = tm.tm_hour * 60 + tm.tm_min, day = (tm.tm_wday + 6) % 7, best = -1;
+  for (int dd = -1; dd <= 7; dd++) {
+    for (int k = 0; k < 2; k++) {
+      const Period &p = cfg.tmr[(day + dd + 7) % 7][k];
+      if (!p.en) continue;
+      int a = dd * 1440 + p.on - mod, b = dd * 1440 + p.off + (p.off < p.on ? 1440 : 0) - mod;
+      if (a > 0 && (best < 0 || a < best)) { best = a; on = true; }
+      if (b > 0 && (best < 0 || b < best)) { best = b; on = false; }
+    }
+  }
+  return best;
+}
+String tgWhen(int minsFromNow) {   // "22:00" today, "Tue 07:00" later
+  uint32_t now = nowT(), t = now - now % 60 + minsFromNow * 60UL;
+  struct tm a, b; localTm(now, a); localTm(t, b);
+  String s = b.tm_yday == a.tm_yday ? String("") : String(TG_DAY[b.tm_wday]) + " ";
+  return s + tgHm(b.tm_hour * 60 + b.tm_min);
+}
+
+String tgAcState() {
+  if (!ac.on) return "disabled";
+  static const char *const S[] = {"off", "waiting", "cooling", "blocked"};
+  return String(S[acSt & 3]) + " — " + acWhy;
+}
+
+String tgSplLine(int i) {
+  const SplitUnit &u = spl[i];
+  String s = u.kind == 1 ? splStateTxt(u.st)
+           : u.kind == 2 ? (splRun[i].last >= 0 ? String("last \"") + u.cmd[splRun[i].last] + "\"" : String("—"))
+           : String("IR not set up");
+  if (splRun[i].offSet) s += " · off in " + tgDur((splRun[i].offAtMs - millis()) / 1000);
+  return s;
+}
+
+String tgUpdated() {
+  if (!timeValid()) return "";
+  struct tm tm; localTm(nowT(), tm);
+  char b[24]; snprintf(b, sizeof b, "\n\nUpdated %02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+  return b;
+}
+
+String tgStatusTxt() {
+  String t;
+  if (!linkOk) t += "⚠️ No link to the unit\n";
+  if (regOk[R_POWER]) {
+    t += unitOn() ? "🟢 Unit ON" : "⚪ Unit OFF";
+    if (unitOn()) t += " · supply " + tgLvl(supLvl()) + " · exhaust " + tgLvl(exhLvl());
+  } else t += "Unit: —";
+  t += "\n🌡 Room " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
+  t += "\n     Supply " + tgTemp(R_SA) + " · Exhaust " + tgTemp(R_OA);
+  if (regOk[R_STATUS] && (regs[R_STATUS] & ST_DEFROST)) t += "\n❄️ Defrosting";
+  if (regOk[R_ERR] && regs[R_ERR]) t += "\n⚠️ Unit error code " + String(regs[R_ERR]);
+  t += "\n⚙️ Speed: ";
+  if (!cfg.rulesOn) t += "manual";
+  else if (activeRule >= 0) t += "temperature rule " + String(activeRule + 1);
+  else t += "temperature rules (none matches)";
+  if (cfg.timerOn) {
+    t += "\n⏱ Timer on";
+    bool on = false; int m;
+    if (timeValid() && (m = timerNext(on)) >= 0) t += String(" · next ") + (on ? "ON " : "OFF ") + tgWhen(m);
+    if (manualMs) {
+      t += "\n     changed by hand";
+      uint32_t el = (millis() - manualMs) / 1000;
+      if (cfg.revertMin && el < cfg.revertMin * 60UL) t += ", back to the schedule in " + tgDur(cfg.revertMin * 60UL - el);
+    }
+  } else t += "\n⏱ Timer off";
+  t += "\n🌬 ByPass cond: " + tgAcState();
+  for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
+  return t + tgUpdated();
+}
+
+String tgReportToday() {
+  if (!timeValid()) return "📊 Today\nThe controller time is not synced yet.";
+  uint32_t now = nowT(), d = dayStartOf(now);
+  Agg a;
+  eachHour(d, now + 1, [&](const Sample &s) { a.add(s); });
+  String t = "📊 Today";
+  if (a.w <= 0) return t + "\nThe unit has not run today." + tgUpdated();
+  Sample s = a.get(d);
+  t += "\nRuntime " + tgDur(a.w * 60);
+  t += "\nHeat kept " + String(a.kept / 1000, 1) + " kWh · lost " + String(a.lost / 1000, 1) + " kWh";
+  t += "\nFans " + String(a.fan / 1000, 2) + " kWh";
+  t += "\nAverage room " + String(s.room, 1) + " °C · outdoor " + String(s.out, 1) + " °C";
+  return t + tgUpdated();
+}
+
+String tgReportWeek() {
+  if (!timeValid()) return "📅 Last 7 days\nThe controller time is not synced yet.";
+  uint32_t now = nowT(), d0 = dayStartOf(now);
+  for (int i = 0; i < 6; i++) d0 = prevDay(d0);
+  String t = "📅 Last 7 days\nruntime · heat kept / lost · fans, kWh";
+  Agg all; int n = 0;
+  eachDay(d0, now + 1, [&](const Sample &s) {
+    struct tm tm; localTm(s.t, tm);
+    char b[24]; snprintf(b, sizeof b, "\n%s %02d.%02d  ", TG_DAY[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1);
+    t += b; t += tgDur(s.w * 60) + " · " + String(s.kept / 1000, 1) + " / " + String(s.lost / 1000, 1) + " · " + String(s.fan / 1000, 2);
+    all.add(s); n++;
+  });
+  if (!n) return t + "\nThe unit has not run." + tgUpdated();
+  t += "\nTotal  " + tgDur(all.w * 60) + " · " + String(all.kept / 1000, 1) + " / " + String(all.lost / 1000, 1) + " · " + String(all.fan / 1000, 2);
+  return t + tgUpdated();
+}
+
+const char TG_HELP[] =
+  "Commands (also in the Menu button):\n"
+  "/menu — main menu\n"
+  "/status — unit, temperatures, ByPass cond, split ACs\n"
+  "/on, /off — switch the unit\n"
+  "/speed 5 or /speed 5 4 — fan speed (supply, exhaust), levels 0–10\n"
+  "/bypass — ByPass cond (free cooling by bypass)\n"
+  "/split — split ACs remote\n"
+  "/today, /week — energy reports\n\n"
+  "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
+
+void tgPendInit(int k, int i) {
+  tgPend[k].ac = i; tgPend[k].st = spl[i].st;
+  if (tgPend[k].st.temp < 16 || tgPend[k].st.temp > 30) tgPend[k].st.temp = 24;
+  if (tgPend[k].st.mode > 4) tgPend[k].st.mode = 1;
+  if (tgPend[k].st.fan > 5) tgPend[k].st.fan = 0;
+}
+
+// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "td", "wk", "help") as a new message (msgId 0) or in place
+void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
+  String t, kb, back = tgB("« Menu", "m");
+  if (scr == "st") {
+    t = tgStatusTxt();
+    kbRow(kb, tgB("On", "on") + "," + tgB("Off", "off"));
+    kbRow(kb, tgB("Supply −", "s-") + "," + tgB("Supply +", "s+"));
+    kbRow(kb, tgB("Exhaust −", "e-") + "," + tgB("Exhaust +", "e+"));
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
+    kbRow(kb, tgB("🔄 Refresh", "st") + "," + back);
+  } else if (scr == "b") {
+    t = String("🌬 ByPass cond: ") + (ac.on ? "enabled" : "disabled");
+    if (ac.on) t += "\nState: " + tgAcState();
+    t += String("\nRelay 1: ") + (relayState[AC_RELAY] ? "closed (bypass on)" : "open");
+    t += "\n\nDesired room: " + String(ac.tgt) + " °C";
+    t += "\nOutdoor cooler than room by: ≥ " + String(ac.d) + " °C";
+    t += "\nHysteresis: " + String(ac.hyst) + " °C";
+    t += "\nMin hold time: " + String(ac.hold) + " min";
+    t += "\nAllowed hours: " + (ac.hrs ? tgHm(ac.from) + "–" + tgHm(ac.to) : String("any time"));
+    kbRow(kb, ac.on ? tgB("Disable", "b:off") : tgB("Enable", "b:on"));
+    kbRow(kb, tgB("Desired −", "b:t-") + "," + tgB("Desired +", "b:t+"));
+    kbRow(kb, tgB("Delta −", "b:d-") + "," + tgB("Delta +", "b:d+"));
+    kbRow(kb, tgB("Hysteresis −", "b:h-") + "," + tgB("Hysteresis +", "b:h+"));
+    kbRow(kb, tgB("Hold −5 min", "b:o-") + "," + tgB("Hold +5 min", "b:o+"));
+    kbRow(kb, tgB("⏰ Allowed hours", "bh"));
+    kbRow(kb, tgB("🔄 Refresh", "b") + "," + back);
+    t += tgUpdated();
+  } else if (scr == "bh") {
+    t = "⏰ ByPass cond allowed hours\nFrom " + tgHm(ac.from) + " to " + tgHm(ac.to) + (ac.hrs ? String(" (in use)") : String(" (not in use: any time)"));
+    kbRow(kb, tgB("From −1 h", "bh:f-") + "," + tgB("From +1 h", "bh:f+"));
+    kbRow(kb, tgB("To −1 h", "bh:u-") + "," + tgB("To +1 h", "bh:u+"));
+    kbRow(kb, ac.hrs ? tgB("Any time", "bh:x") : tgB("Only these hours", "bh:x"));
+    kbRow(kb, tgB("« ByPass cond", "b"));
+  } else if (scr == "sp") {
+    t = "❄️ Split ACs";
+    int n = 0;
+    for (int i = 0; i < SPL_MAX; i++) {
+      if (!splUsed(i)) continue;
+      n++;
+      kbRow(kb, tgB(utf8Cut(String(spl[i].name) + " · " + tgSplLine(i), 60), "sp:" + String(i)));
+    }
+    t += n ? "\nTap an AC to open its remote." : "\nNo split ACs yet. Add them on the Split ACs tab of the web UI.";
+    kbRow(kb, tgB("🔄 Refresh", "sp") + "," + back);
+  } else if (scr.startsWith("sp:")) {
+    int i = scr.substring(3).toInt();
+    const SplitUnit &u = spl[i];
+    String c = "sp:" + String(i) + ":";
+    t = String("❄️ ") + u.name + " (relay " + u.relay + ")";
+    if (u.kind == 1) {
+      if (tgPend[k].ac != i) tgPendInit(k, i);
+      const TgPend &p = tgPend[k];
+      SplitSt s = p.st; s.on = 1;
+      t += "\nSent: " + splStateTxt(u.st);
+      t += "\nOn / Send sends: " + splStateTxt(s);
+      kbRow(kb, tgB("On", c + "on") + "," + tgB("Off", c + "off"));
+      kbRow(kb, tgB(String("Mode: ") + SPL_MODE[p.st.mode] + " ▸", c + "m") + "," + tgB(String("Fan: ") + SPL_FAN[p.st.fan] + " ▸", c + "f"));
+      kbRow(kb, tgB("Temp −", c + "t-") + "," + tgB(String(p.st.temp) + " °C", c + "x") + "," + tgB("Temp +", c + "t+"));
+      kbRow(kb, tgB(String("Swing: ") + (p.st.swing ? "on" : "off") + " ▸", c + "w") + "," + tgB("📤 Send", c + "go"));
+    } else if (u.kind == 2) {
+      if (splRun[i].last >= 0) t += String("\nLast sent: \"") + u.cmd[splRun[i].last] + "\"";
+      String row; int inRow = 0;
+      for (int j = 0; j < u.nCmd; j++) {
+        if (inRow) row += ',';
+        row += tgB(u.cmd[j], c + "c:" + String(j));
+        if (++inRow == 2) { kbRow(kb, row); row = ""; inRow = 0; }
+      }
+      if (inRow) kbRow(kb, row);
+    } else t += "\nIR not set up. Scan the remote on the Split ACs tab of the web UI.";
+    if (u.kind && !splOffCheck(i).length()) {
+      t += splRun[i].offSet ? "\nOff timer: in " + tgDur((splRun[i].offAtMs - millis()) / 1000) : String("\nOff timer: not set");
+      kbRow(kb, tgB("Off in 30 min", c + "o:30") + "," + tgB("1 h", c + "o:60") + "," + tgB("2 h", c + "o:120") + "," + tgB("4 h", c + "o:240"));
+      if (splRun[i].offSet) kbRow(kb, tgB("Cancel off timer", c + "o:0"));
+    }
+    kbRow(kb, tgB("🔄 Refresh", "sp:" + String(i)) + "," + tgB("« Split ACs", "sp"));
+  } else if (scr == "td" || scr == "wk") {
+    t = scr == "td" ? tgReportToday() : tgReportWeek();
+    kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
+    kbRow(kb, back);
+  } else if (scr == "help") {
+    t = TG_HELP;
+    kbRow(kb, back);
+  } else {   // main menu
+    t = "🏠 HRV controller";
+    if (regOk[R_POWER]) t += unitOn() ? " · 🟢 on" : " · ⚪ off";
+    else if (!linkOk) t += " · ⚠️ no link";
+    t += "\nRoom " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
+    kbRow(kb, tgB("📋 Status", "st"));
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
+    kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
+    kbRow(kb, tgB("❓ Help", "help"));
+  }
+  if (note.length()) t = note + "\n\n" + t;
+  tgScreenOut(chat, msgId, utf8Cut(t, 4000), kb);
+}
+
+// ---- actions (buttons and commands). They return a short result for the button toast or the reply ("" = nothing to say).
+String tgPower(bool on, const String &src) {
+  if (!linkOk) return "No link to the unit";
+  if (!ctlPower(on, src.c_str())) return "Failed: " + mbLastErr;
+  return on ? "Unit switched on" : "Unit switched off";
+}
+
+String tgSpeed(int s, int e, const String &src) {
+  if (!linkOk) return "No link to the unit";
+  s = constrain(s, 0, 10); e = constrain(e, 0, 10);
+  if (s == supLvl() && e == exhLvl()) return "Already at supply " + String(s) + " / exhaust " + String(e);
+  if (!ctlSpeeds(s, e, src.c_str())) return "Failed: " + mbLastErr;
+  return "Speed: supply " + String(s) + " / exhaust " + String(e);
+}
+
+String tgBypass(const String &d, const String &src) {   // d = "on", "off", "t+", ... "f+", "u-", "x"
+  AcCfg a = ac;
+  if (d == "on") a.on = 1;
+  else if (d == "off") a.on = 0;
+  else if (d == "t+") a.tgt++;
+  else if (d == "t-") a.tgt--;
+  else if (d == "d+") a.d++;
+  else if (d == "d-") a.d = a.d > 0 ? a.d - 1 : 0;
+  else if (d == "h+") a.hyst++;
+  else if (d == "h-") a.hyst = a.hyst > 0 ? a.hyst - 1 : 0;
+  else if (d == "o+") a.hold += 5;
+  else if (d == "o-") a.hold = a.hold >= 5 ? a.hold - 5 : 0;
+  else if (d == "f+") a.from = (a.from + 60) % 1440;
+  else if (d == "f-") a.from = (a.from + 1380) % 1440;
+  else if (d == "u+") a.to = (a.to + 60) % 1440;
+  else if (d == "u-") a.to = (a.to + 1380) % 1440;
+  else if (d == "x") a.hrs = !a.hrs;
+  else return "";
+  String e = acApply(a, src.c_str());
+  return e.length() ? "Not saved: " + e : String("Saved");
+}
+
+// d = "on", "off", "m", "f", "t+", "t-", "w", "go", "x", "c:<n>", "o:<min>"
+String tgSplit(int k, int i, const String &d, const String &src) {
+  SplitUnit &u = spl[i];
+  if (tgPend[k].ac != i) tgPendInit(k, i);
+  TgPend &p = tgPend[k];
+  if (d.startsWith("o:")) {
+    uint32_t m = d.substring(2).toInt();
+    String e = m ? splOffCheck(i) : String("");
+    if (e.length()) return "Off timer: " + e;
+    splOffTimer(i, m * 60, src.c_str());
+    return m ? "Off in " + tgDur(m * 60) : String("Off timer cancelled");
+  }
+  if (d.startsWith("c:")) {
+    int c = d.substring(2).toInt();
+    if (u.kind != 2 || c < 0 || c >= u.nCmd) return "No such command";
+    return splSendCmd(i, c, src.c_str()) ? String("Sent \"") + u.cmd[c] + "\"" : String("Recorded command cannot be read");
+  }
+  if (u.kind != 1) return "";
+  if (d == "m") p.st.mode = (p.st.mode + 1) % 5;
+  else if (d == "f") p.st.fan = (p.st.fan + 1) % 6;
+  else if (d == "t+") p.st.temp = min(30, p.st.temp + 1);
+  else if (d == "t-") p.st.temp = max(16, p.st.temp - 1);
+  else if (d == "w") p.st.swing = !p.st.swing;
+  else if (d == "on" || d == "go" || d == "off") {
+    SplitSt s = d == "off" ? u.st : p.st;
+    s.on = d != "off";
+    if (!splSendState(i, s, src.c_str())) return protoName(u.proto) + " cannot build this command";
+    return s.on ? "Sent: " + splStateTxt(s) : String("Sent: off");
+  }
+  return "";
 }
 
 // ---- incoming
+void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const String &d) {
+  String src = String("TG ") + tg.name[k], toast, scr = d;
+  if (d == "on" || d == "off") { toast = tgPower(d == "on", src); scr = "st"; }
+  else if (d.length() == 2 && (d[0] == 's' || d[0] == 'e') && (d[1] == '+' || d[1] == '-')) {
+    int s = supLvl() >= 0 ? supLvl() : des.sup, e = exhLvl() >= 0 ? exhLvl() : des.exh, st = d[1] == '+' ? 1 : -1;
+    if (d[0] == 's') s += st; else e += st;
+    toast = (s < 0 || s > 10 || e < 0 || e > 10) ? String("Already at the limit") : tgSpeed(s, e, src);
+    scr = "st";
+  } else if (d.startsWith("b:")) { toast = tgBypass(d.substring(2), src); scr = "b"; }
+  else if (d.startsWith("bh:")) { toast = tgBypass(d.substring(3), src); scr = "bh"; }
+  else if (d.startsWith("sp:")) {
+    int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
+    if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = "This AC is not set up any more"; scr = "sp"; }
+    else {
+      scr = "sp:" + String(i);
+      if (c < 0) tgPendInit(k, i);   // opening the remote starts from the last sent state
+      else toast = tgSplit(k, i, d.substring(c + 1), src);
+    }
+  }
+  tgAnswer(cbId, toast);
+  tgShow(k, chat, msgId, scr, "");
+}
+
 void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   addLog("TG %s: %s", tg.name[k], utf8Cut(text, 60).c_str());
-  tgQueue(tg.chat[k], String("Hi ") + tg.name[k] + ", the HRV controller is connected.\nCommands are not available in this firmware yet.");
+  String t = text, cmd, arg, src = String("TG ") + tg.name[k];
+  t.trim();
+  int sp = t.indexOf(' ');
+  cmd = sp > 0 ? t.substring(0, sp) : t;
+  arg = sp > 0 ? t.substring(sp + 1) : String("");
+  arg.trim();
+  int at = cmd.indexOf('@');   // "/status@MyBot" in groups
+  if (at > 0) cmd = cmd.substring(0, at);
+  cmd.toLowerCase();
+  int64_t chat = tg.chat[k];
+  if (cmd == "/start") tgShow(k, chat, 0, "m", String("Hi ") + tg.name[k] + "!");
+  else if (cmd == "/menu") tgShow(k, chat, 0, "m", "");
+  else if (cmd == "/status") tgShow(k, chat, 0, "st", "");
+  else if (cmd == "/on" || cmd == "/off") tgShow(k, chat, 0, "st", tgPower(cmd == "/on", src));
+  else if (cmd == "/speed") {
+    int s = -1, e = -1;
+    if (sscanf(arg.c_str(), "%d %d", &s, &e) < 1 || s < 0 || s > 10 || (e != -1 && (e < 0 || e > 10)))
+      tgShow(k, chat, 0, "st", "Use /speed 5 (both fans) or /speed 5 4 (supply, exhaust), levels 0–10.");
+    else tgShow(k, chat, 0, "st", tgSpeed(s, e < 0 ? s : e, src));
+  }
+  else if (cmd == "/bypass") tgShow(k, chat, 0, "b", "");
+  else if (cmd == "/split") tgShow(k, chat, 0, "sp", "");
+  else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
+  else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
+  else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
+  else tgShow(k, chat, 0, "m", "Use the buttons below or the Menu button.");
 }
 
 void tgUpdate(const String &r, int u) {
-  int m = jKey(r, u, "message");
-  if (m < 0) return;   // callback_query (inline buttons) comes with the commands
+  int m = jKey(r, u, "message"), cq = -1;
+  if (m < 0) { cq = jKey(r, u, "callback_query"); if (cq < 0) return; m = jKey(r, cq, "message"); }
   int64_t chat = jInt(r, jKey(r, jKey(r, m, "chat"), "id"));
   tgUpdMs = millis();
   int k = tgChatIdx(chat);
   if (k < 0) {
+    if (cq >= 0) { tgAnswer(jStr(r, jKey(r, cq, "id")), "Not allowed"); return; }
     String from = jStr(r, jKey(r, jKey(r, m, "from"), "first_name"));
     if (chat != tgRejId) addLog("Telegram: ignored a message from %s (chat %s)", from.c_str(), i64s(chat).c_str());
     tgRejId = chat; tgRejName = utf8Cut(from.length() ? from : i64s(chat), TG_NAME - 1); tgRejMs = millis();
     return;
   }
-  tgCommand(k, jStr(r, jKey(r, m, "text")));
+  tgActiveMs = millis();
+  if (cq >= 0) tgCallback(k, chat, (int32_t)jInt(r, jKey(r, m, "message_id")), jStr(r, jKey(r, cq, "id")), jStr(r, jKey(r, cq, "data")));
+  else {
+    String text = jStr(r, jKey(r, m, "text"));
+    if (text.length()) tgCommand(k, text);
+  }
 }
 
 void tgGetUpdates() {
@@ -1200,6 +1638,7 @@ void tgBegin() {
   tgHttp.setReuse(true);
   tgHttp.setConnectTimeout(3000);
   tgHttp.setTimeout(3000);
+  for (int i = 0; i < TG_CHATS; i++) tgPend[i].ac = -1;
 }
 
 void tgTick() {
@@ -1209,8 +1648,11 @@ void tgTick() {
   uint32_t now = millis();
   if ((int32_t)(now - tgNextMs) < 0 || pollNow) return;   // backing off, or a Modbus poll / write goes first
   if (!ETH.linkUp() || !ETH.hasIP()) return;
+  if (tgCmdsDue) { tgCmdsDue = false; tgRegisterCommands(); }
   if (tgQLen) { tgSendNext(); return; }                  // one request per pass
-  if (now - tgPollMs >= tg.poll * 1000UL) { tgPollMs = now; tgGetUpdates(); }
+  // poll every second for a minute after the last message or button press, so buttons answer quickly
+  uint32_t every = tgActiveMs && now - tgActiveMs < 60000 ? 1000 : tg.poll * 1000UL;
+  if (now - tgPollMs >= every) { tgPollMs = now; tgGetUpdates(); }
 }
 
 // ============================================================ history storage
@@ -1636,18 +2078,26 @@ void handleLog() {
 }
 
 // ============================================================ web: control
-void handlePower() {
-  bool on = server.arg("on").toInt() == 1;
-  if (!setPower(on, "Web")) { sendErr(mbLastErr); return; }
+// Manual power / speed change (web and Telegram): a manual OFF makes ByPass cond wait, and the timer revert starts
+bool ctlPower(bool on, const char *src) {
+  if (!setPower(on, src)) return false;
   acManOff = !on;
   if (cfg.timerOn) manualMs = millis();
+  return true;
+}
+bool ctlSpeeds(int s, int e, const char *src) {
+  if (!setSpeeds(s, e, src)) return false;
+  if (cfg.timerOn) manualMs = millis();
+  return true;
+}
+
+void handlePower() {
+  if (!ctlPower(server.arg("on").toInt() == 1, "Web")) { sendErr(mbLastErr); return; }
   sendOk();
 }
 
 void handleSpeed() {
-  int s = constrain(server.arg("s").toInt(), 0, 10), e = constrain(server.arg("e").toInt(), 0, 10);
-  if (!setSpeeds(s, e, "Web")) { sendErr(mbLastErr); return; }
-  if (cfg.timerOn) manualMs = millis();
+  if (!ctlSpeeds(server.arg("s").toInt(), server.arg("e").toInt(), "Web")) { sendErr(mbLastErr); return; }
   sendOk();
 }
 
@@ -1862,13 +2312,8 @@ void handleConfigSet() {
     a.hold = num("hold", 0, 240, 5);
     a.hrs = server.arg("hrs").toInt() ? 1 : 0;
     a.from = num("from", 0, 1439, 1320); a.to = num("to", 0, 1439, 480);
-    if (a.hrs && a.from == a.to) { sendErr("start and end time must differ"); return; }
-    int s = splOfRelay(AC_RELAY);
-    if (a.on && s >= 0) { sendErr(String("relay 1 is used by split AC ") + spl[s].name); return; }
-    ac = a;
-    saveAc();
-    addLog("ByPass cond saved (%s, desired %d °C, delta %d °C)", ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
-    acTick();
+    String e = acApply(a, "Web");
+    if (e.length()) { sendErr(e); return; }
     sendOk();
     return;
   } else if (sec == "tg") {   // own key, not in cfg
@@ -1915,7 +2360,7 @@ void handleConfigSet() {
     bool newTok = strcmp(t.tok, tg.tok) != 0;
     tg = t;
     saveTg();
-    if (newTok) { tgTls.stop(); tgFresh = true; tgOffset = 0; tgQLen = 0; tgErr = ""; tgErrMs = 0; tgOkMs = 0; }
+    if (newTok) { tgTls.stop(); tgFresh = true; tgOffset = 0; tgQLen = 0; tgErr = ""; tgErrMs = 0; tgOkMs = 0; tgCmdsDue = true; }
     if (tgRejId && tgChatIdx(tgRejId) >= 0) tgRejId = 0;
     tgBackoff = 0; tgNextMs = millis(); tgPollMs = 0;
     addLog("Telegram saved (%s, %d chat%s)", tg.on ? "enabled" : "disabled", tgChatCount(), tgChatCount() == 1 ? "" : "s");
@@ -2124,10 +2569,8 @@ void handleSplitCmdDel() {
 void handleSplitOffTimer() {
   int i = splArg();
   if (i < 0) { sendErr("no such AC"); return; }
-  SplitUnit &u = spl[i]; SplitRun &r = splRun[i];
-  if (u.kind == 1 ? !u.st.on : u.kind == 2 ? u.offCmd < 0 : true) {
-    sendErr(u.kind == 2 ? "set the off command first" : u.kind == 1 ? "the AC is off" : "IR not set up"); return;
-  }
+  String e = splOffCheck(i);
+  if (e.length()) { sendErr(e); return; }
   uint32_t sec;
   if (server.hasArg("at")) {
     int a = server.arg("at").toInt();
@@ -2142,11 +2585,9 @@ void handleSplitOffTimer() {
   } else {
     int m = server.arg("min").toInt();
     if (m < 0 || m > 1440) { sendErr("bad time"); return; }
-    if (!m) { r.offSet = false; addLog("Split AC %s: off timer cancelled", u.name); sendOk(); return; }
     sec = m * 60UL;
   }
-  r.offSet = true; r.offAtMs = millis() + sec * 1000UL;
-  addLog("Split AC %s: off timer in %lu min", u.name, (unsigned long)((sec + 59) / 60));
+  splOffTimer(i, sec, "Web");
   sendOk();
 }
 
