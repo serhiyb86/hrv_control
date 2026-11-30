@@ -248,7 +248,7 @@ const char *SPL_FAN[] = {"auto", "min", "low", "medium", "high", "max"};
 TgCfg tg;
 NetworkClientSecure tgTls;
 HTTPClient tgHttp;
-uint8_t tgSt = 0;                            // 0 disabled, 1 not set up (no token or no chat), 2 working, 3 error (backing off)
+uint8_t tgSt = 0;                            // 0 disabled, 1 not set up (no token), 2 working, 3 error (backing off)
 String tgErr;
 uint32_t tgOkMs = 0, tgErrMs = 0, tgUpdMs = 0, tgSent = 0, tgNextMs = 0, tgPollMs = 0, tgBackoff = 0;
 bool tgFresh = true, tgHeapLogged = false;   // tgFresh: after boot / token change, skip what was sent while not listening
@@ -1176,7 +1176,7 @@ void tgBegin() {
 
 void tgTick() {
   if (!tg.on) { tgSt = 0; return; }
-  if (!tg.tok[0] || !tgChatCount()) { tgSt = 1; return; }
+  if (!tg.tok[0]) { tgSt = 1; return; }   // polls without chats too, so a first message shows up for Add
   if (tgSt < 2) tgSt = 2;
   uint32_t now = millis();
   if ((int32_t)(now - tgNextMs) < 0 || pollNow) return;   // backing off, or a Modbus poll / write goes first
