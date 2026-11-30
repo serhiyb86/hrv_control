@@ -1090,16 +1090,23 @@ void tgFail(const String &e) {
 }
 
 // One Bot API request. The TLS connection stays open between requests: a new handshake takes about a second.
+// Telegram closes idle connections, so a failure on a reused connection is retried once on a fresh one.
+// Not after a read timeout: the request may have arrived, and a retried sendMessage would come twice.
 int tgApi(const char *method, const String &query, const String &body, String &resp) {
   String path = String("/bot") + tg.tok + "/" + method + query;
-  if (!tgHttp.begin(tgTls, "api.telegram.org", 443, path, true)) return HTTPC_ERROR_CONNECTION_REFUSED;
-  int code;
-  if (body.length()) { tgHttp.addHeader("Content-Type", "application/json"); code = tgHttp.POST(body); }
-  else code = tgHttp.GET();
-  if (code > 0) resp = tgHttp.getString();   // error replies carry a JSON description too
-  tgHttp.end();
-  if (code <= 0) tgTls.stop();
-  else if (!tgHeapLogged) { tgHeapLogged = true; addLog("Telegram: connected, free heap %u bytes", (unsigned)ESP.getFreeHeap()); }
+  int code = HTTPC_ERROR_CONNECTION_REFUSED;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool reused = tgTls.connected();
+    if (!tgHttp.begin(tgTls, "api.telegram.org", 443, path, true)) return HTTPC_ERROR_CONNECTION_REFUSED;
+    if (body.length()) { tgHttp.addHeader("Content-Type", "application/json"); code = tgHttp.POST(body); }
+    else code = tgHttp.GET();
+    if (code > 0) resp = tgHttp.getString();   // error replies carry a JSON description too
+    tgHttp.end();
+    if (code > 0) break;
+    tgTls.stop();
+    if (!reused || code == HTTPC_ERROR_READ_TIMEOUT) break;
+  }
+  if (code > 0 && !tgHeapLogged) { tgHeapLogged = true; addLog("Telegram: connected, free heap %u bytes", (unsigned)ESP.getFreeHeap()); }
   return code;
 }
 
