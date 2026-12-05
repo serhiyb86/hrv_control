@@ -9,6 +9,7 @@
 //                   fan rules by temperature, weekly timer
 //   Split ACs     - air conditioners over IR (one relay each), in-app remote scan, off timer
 //   Energy        - heat kept / lost, history charts, CSV, clear history
+//   Heat pump     - debug charts: X1 LP and X2 compressor inputs, compressor NTC (ADS1115), input change log
 //   Advanced      - link settings, raw register access, log
 //
 // Link (see CH-HRV3.5KDC_modbus_investigation.md): slave 14, 4800 8N1, FC03 reads.
@@ -18,10 +19,12 @@
 //   /m/YYYYMMDD.bin  one record per minute, kept 7 days
 //   /h/YYYYMM.bin    one record per hour,   kept 24 months
 //   /d/YYYY.bin      one record per day,    kept 10 years
+//   Heat pump: /hpm/YYYYMMDD.bin minutes (8 days), /hph/YYYYMM.bin hours (12 months), /hpe/YYYYMM.bin input changes (3 months)
 
 #include <Arduino.h>
 #include <ETH.h>
 #include <WebServer.h>
+#include <Wire.h>
 #include <PCF8574.h>
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -69,6 +72,11 @@ bool relayState[8] = {false};
 
 #define IR_TX_PIN 32  // board IR sender (vendor demo 09_IR_SendDemo)
 #define IR_RX_PIN 33  // board IR receiver (vendor demo 12.IR_receive_code)
+
+// Heat pump debug inputs (vendor schematic HKL-EA8-V3.0.02): optocoupler inputs X1..X8 on a second PCF8574
+// (P0..P7, pin low while the contact is closed), analog inputs on an ADS1115: ADC01 terminal = AIN2 (0-5 V),
+// ADC02 terminal = AIN3 (4-20 mA input, 200 ohm to GND on the board). Both on the I2C bus SDA 4 / SCL 5.
+const uint8_t HP_IN_ADDR = 0x26, HP_ADC_ADDR = 0x48;
 
 const char *TZ_INFO = "EET-2EEST,M3.5.0/3,M10.5.0/4";   // Europe/Kyiv
 const char *NTP1 = "pool.ntp.org";
@@ -203,6 +211,22 @@ struct MinAcc { uint32_t t; double room, out, exh, sup, kept, lost, fan; uint16_
 
 struct Live { float kept, lost, fan, cool; bool heating; };   // cool = free cooling while the bypass is open, W
 
+// Heat pump debug: X1 = LP switch, X2 = compressor, NTC 10k on ADC02/ADC01. Own NVS key "hp".
+const uint32_t HP_MAGIC = 0x48503031;   // "HP01"
+struct HpCfg {
+  uint32_t magic;
+  uint8_t ch, inv1, inv2;      // ADS1115 input 2 (ADC01) or 3 (ADC02); X1/X2 ON while the contact is open
+  float vs, rl, r25, beta, ofs; // NTC supply V, resistor input->GND ohm, NTC ohm at 25 °C, Beta K, correction °C
+};
+// History: /hpm/YYYYMMDD.bin minutes (8 days), /hph/YYYYMM.bin hours (12 months), /hpe/YYYYMM.bin input changes (3 months)
+struct __attribute__((packed)) HpMin  { uint32_t t; int16_t tavg, tmax; uint8_t x1s, x2s, x1n, x2n; };          // °C x10; seconds ON; starts
+struct __attribute__((packed)) HpHour { uint32_t t; int16_t tavg, tmax; uint16_t x1s, x2s, x1n, x2n, n; };     // n = minutes recorded
+struct __attribute__((packed)) HpEv   { uint32_t t; uint8_t in, st; };                                         // in 1 = X1, 2 = X2
+struct HpAcc { uint32_t t, ms, xms[2]; double tsum; uint16_t tn; float tmax; uint8_t xn[2]; };                  // minute being built
+struct HpSlot { uint16_t m, tn; int32_t ts; int16_t tmax; uint16_t x1s, x2s, x1n, x2n; };                     // one chart slot
+typedef std::function<void(const HpMin &)> HpMinCb;
+typedef std::function<void(const HpHour &)> HpHourCb;
+
 typedef std::function<void(const Sample &)> SampleCb;
 typedef std::function<void(const uint8_t *)> RecCb;
 
@@ -264,6 +288,19 @@ int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that
 bool tgCmdsDue = true;                       // register the command list (Menu button) after boot / token change
 uint32_t tgActiveMs = 0;                     // last update received: poll every second for a minute after it
 TgPend tgPend[TG_CHATS];
+
+HpCfg hp;
+bool hpInOk = false, hpAdcOk = true, hpConv = false;  // input states valid; ADS1115 answers; conversion started
+uint8_t hpX[2] = {0, 0}, hpPend[2] = {0, 0}, hpInFails = 0, hpAdcFails = 0;
+uint8_t hpPga = 1;                                    // ADS1115 range index into HP_FS
+uint32_t hpChgMs[2] = {0, 0}, hpInMs = 0, hpAdcMs = 0, hpConvMs = 0;
+float hpV = NAN, hpOhm = NAN, hpT = NAN;
+String hpErr = "not read yet";
+HpAcc hpAcc = {};
+HpMin hpBuf[5]; int hpBufN = 0;
+uint32_t hpLastHour = 0, hpCleanDay = 0; bool hpHistInit = false;
+const float HP_FS[6] = {6.144f, 4.096f, 2.048f, 1.024f, 0.512f, 0.256f};   // ADS1115 PGA full scale, V
+const int HP_EV_MAX = 200;
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -389,6 +426,8 @@ void loadConfig() {
   if (tgLen == sizeof tg) prefs.getBytes("tg", &tg, sizeof tg);
   else if (tgLen == sizeof(TgCfg1)) tgMigrate1();
   if (tg.magic != TG_MAGIC) tgDefaults();
+  if (prefs.getBytesLength("hp") == sizeof hp) prefs.getBytes("hp", &hp, sizeof hp);
+  if (hp.magic != HP_MAGIC) hp = {HP_MAGIC, 3, 0, 0, 5.0f, 200.0f, 10000.0f, 3950.0f, 0.0f};
 }
 
 // "TG01" (3 chats) -> "TG02" (10 chats): same fields, longer chat lists
@@ -418,6 +457,7 @@ void tgDefaults() {
 void saveConfig() { prefs.putBytes("cfg", &cfg, sizeof cfg); }
 void saveAc() { prefs.putBytes("ac", &ac, sizeof ac); }
 void saveTg() { prefs.putBytes("tg", &tg, sizeof tg); }
+void saveHp() { prefs.putBytes("hp", &hp, sizeof hp); }
 
 void saveDesiredIfDirty() {
   if (desDirty && millis() - desDirtyMs > 30000) {
@@ -1952,6 +1992,237 @@ void minuteTick() {
   timerTick();
 }
 
+// ============================================================ heat pump (debug: X1 LP, X2 compressor, compressor NTC)
+// Inputs are read every 100 ms (a change counts after 2 equal reads), the NTC every 2 s. Recorded while the time is
+// valid, whatever the HRV does. Minute records hold the share of time ON (scaled to 60 s), starts and the temperature.
+void pathHpMin(char *b, uint32_t t)  { struct tm tm; localTm(t, tm); sprintf(b, "/hpm/%04d%02d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday); }
+void pathHpHour(char *b, uint32_t t) { struct tm tm; localTm(t, tm); sprintf(b, "/hph/%04d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1); }
+void pathHpEv(char *b, uint32_t t)   { struct tm tm; localTm(t, tm); sprintf(b, "/hpe/%04d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1); }
+
+void hpFlush() {
+  if (fsOk) {
+    char p[24];
+    for (int i = 0; i < hpBufN; i++) { pathHpMin(p, hpBuf[i].t); appendRec(p, &hpBuf[i], sizeof(HpMin)); }
+  }
+  hpBufN = 0;
+}
+
+void hpFinishMin() {
+  HpMin r;
+  r.t = hpAcc.t;
+  r.tavg = hpAcc.tn ? toI16(hpAcc.tsum / hpAcc.tn) : NOVAL;
+  r.tmax = hpAcc.tn ? toI16(hpAcc.tmax) : NOVAL;
+  uint8_t s[2];
+  for (int i = 0; i < 2; i++) s[i] = hpAcc.ms ? (uint8_t)min(60L, lround(60.0 * hpAcc.xms[i] / hpAcc.ms)) : 0;
+  r.x1s = s[0]; r.x2s = s[1]; r.x1n = hpAcc.xn[0]; r.x2n = hpAcc.xn[1];
+  hpBuf[hpBufN++] = r;
+  if (hpBufN >= 5) hpFlush();
+}
+
+// Starts a new minute when the clock moved on (finishing the previous one). Call only while timeValid().
+void hpMinKey() {
+  uint32_t now = nowT(), key = now - now % 60;
+  if (hpAcc.t == key) return;
+  if (hpAcc.t && (hpAcc.ms || hpAcc.tn)) hpFinishMin();
+  memset(&hpAcc, 0, sizeof hpAcc);
+  hpAcc.t = key;
+}
+
+void eachHpMin(uint32_t t0, uint32_t t1, const HpMinCb &cb) {
+  if (fsOk) {
+    char p[24];
+    for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
+      pathHpMin(p, d);
+      readRecs(p, sizeof(HpMin), t0, t1, [&](const uint8_t *b) { HpMin r; memcpy(&r, b, sizeof r); cb(r); });
+    }
+  }
+  for (int i = 0; i < hpBufN; i++) if (hpBuf[i].t >= t0 && hpBuf[i].t < t1) cb(hpBuf[i]);
+}
+
+bool hpHourOf(uint32_t h, HpHour &o) {
+  uint32_t n = 0, tn = 0, x1 = 0, x2 = 0, n1 = 0, n2 = 0; double ts = 0; int16_t mx = NOVAL;
+  eachHpMin(h, h + 3600, [&](const HpMin &r) {
+    n++; x1 += r.x1s; x2 += r.x2s; n1 += r.x1n; n2 += r.x2n;
+    if (r.tavg != NOVAL) { ts += r.tavg; tn++; }
+    if (r.tmax > mx) mx = r.tmax;   // NOVAL is the smallest int16
+  });
+  if (!n) return false;
+  o = {h, tn ? (int16_t)lround(ts / tn) : NOVAL, mx, (uint16_t)x1, (uint16_t)x2, (uint16_t)n1, (uint16_t)n2, (uint16_t)n};
+  return true;
+}
+
+// Hours from files, plus the hours not yet rolled up (built from minute records)
+void eachHpHour(uint32_t t0, uint32_t t1, const HpHourCb &cb) {
+  if (fsOk) {
+    char p[24];
+    for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
+      pathHpHour(p, m);
+      readRecs(p, sizeof(HpHour), t0, t1, [&](const uint8_t *b) { HpHour r; memcpy(&r, b, sizeof r); cb(r); });
+    }
+  }
+  uint32_t now = nowT(), curH = now - now % 3600;
+  uint32_t h = hpLastHour ? hpLastHour + 3600 : curH;
+  if (h < curH - 2 * 3600) h = curH - 2 * 3600;
+  for (; h <= curH; h += 3600) {
+    if (h < t0 || h >= t1) continue;
+    HpHour r;
+    if (hpHourOf(h, r)) cb(r);
+  }
+}
+
+void hpCleanup() {
+  struct tm tm;
+  uint32_t now = nowT();
+  localTm(now - 8 * 86400UL, tm);
+  deleteOlder("/hpm", (tm.tm_year + 1900) * 10000L + (tm.tm_mon + 1) * 100 + tm.tm_mday, false);
+  localTm(now - 366 * 86400UL, tm);
+  deleteOlder("/hph", (tm.tm_year + 1900) * 100L + tm.tm_mon + 1, false);
+  localTm(now - 92 * 86400UL, tm);
+  deleteOlder("/hpe", (tm.tm_year + 1900) * 100L + tm.tm_mon + 1, false);
+}
+
+void hpRollup() {
+  if (!fsOk || !timeValid()) return;
+  uint32_t now = nowT(), curH = now - now % 3600;
+  if (!hpHistInit) { hpHistInit = true; hpLastHour = lastRecT("/hph", sizeof(HpHour)); }
+  uint32_t h = hpLastHour ? hpLastHour + 3600 : curH - 8 * 86400UL;
+  if (h + 8 * 86400UL < curH) h = curH - 8 * 86400UL;
+  char p[24];
+  for (int g = 0; h < curH && g < 200; h += 3600, g++) {
+    HpHour r;
+    if (hpHourOf(h, r)) { pathHpHour(p, h); appendRec(p, &r, sizeof r); }
+    hpLastHour = h;
+  }
+  uint32_t d = dayStartOf(now);
+  if (d != hpCleanDay) { hpCleanDay = d; hpCleanup(); }
+}
+
+void hpEdge(int i, uint8_t st) {
+  if (!timeValid()) return;
+  if (st && hpAcc.xn[i] < 255) hpAcc.xn[i]++;
+  if (!fsOk) return;
+  HpEv e = {nowT(), (uint8_t)(i + 1), st};
+  char p[24];
+  pathHpEv(p, e.t);
+  appendRec(p, &e, sizeof e);
+}
+
+void hpInTick(uint32_t ms) {
+  if (ms - hpInMs < 100) return;
+  uint32_t dt = hpInMs ? ms - hpInMs : 0;
+  if (dt > 1000) dt = 1000;
+  hpInMs = ms;
+  uint8_t b = 0;
+  bool ok = Wire.requestFrom((int)HP_IN_ADDR, 1) == 1;
+  if (ok) b = Wire.read();
+  if (!ok) {
+    if (hpInFails < 255) hpInFails++;
+    if (hpInFails == 5 && hpInOk) { hpInOk = false; addLog("Heat pump: input expander (I2C 0x26) does not answer"); }
+    return;
+  }
+  hpInFails = 0;
+  uint8_t r[2] = {(uint8_t)(!(b & 1) ^ hp.inv1), (uint8_t)(!(b & 2) ^ hp.inv2)};   // pin low = contact closed
+  if (!hpInOk) {                     // first read (boot, expander back, polarity changed): take the state as it is
+    hpInOk = true;
+    for (int i = 0; i < 2; i++) { hpX[i] = r[i]; hpPend[i] = 0; hpChgMs[i] = ms; }
+    addLog("Heat pump inputs: X1 LP %s, X2 compressor %s", hpX[0] ? "ON" : "OFF", hpX[1] ? "ON" : "OFF");
+    return;
+  }
+  if (timeValid()) {                 // time ON with the state that held since the last read
+    hpMinKey();
+    hpAcc.ms += dt;
+    for (int i = 0; i < 2; i++) if (hpX[i]) hpAcc.xms[i] += dt;
+  }
+  for (int i = 0; i < 2; i++) {
+    if (r[i] == hpX[i]) { hpPend[i] = 0; continue; }
+    if (++hpPend[i] < 2) continue;   // debounce: 2 equal reads
+    hpX[i] = r[i]; hpPend[i] = 0; hpChgMs[i] = ms;
+    hpEdge(i, r[i]);
+  }
+}
+
+bool adsWrite(uint8_t reg, uint16_t v) {
+  Wire.beginTransmission(HP_ADC_ADDR);
+  Wire.write(reg); Wire.write((uint8_t)(v >> 8)); Wire.write((uint8_t)(v & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+bool adsRead(uint8_t reg, int16_t &v) {
+  Wire.beginTransmission(HP_ADC_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((int)HP_ADC_ADDR, 2) != 2) return false;
+  uint8_t hi = Wire.read(), lo = Wire.read();
+  v = (int16_t)((hi << 8) | lo);
+  return true;
+}
+
+void hpAdcFail() {
+  if (hpAdcFails < 255) hpAdcFails++;
+  if (hpAdcFails == 3) {
+    hpAdcOk = false; hpV = hpOhm = hpT = NAN; hpErr = "ADS1115 (I2C 0x48) does not answer";
+    addLog("Heat pump: %s", hpErr.c_str());
+  }
+}
+
+// NTC between the supply and the input, rl from the input to GND: R = rl * (vs - V) / V, then the Beta equation
+void hpSetTemp(float v) {
+  hpV = v;
+  if (v < 0.002f) { hpOhm = hpT = NAN; hpErr = "no sensor (open circuit)"; return; }
+  if (v > hp.vs * 0.995f) { hpOhm = hpT = NAN; hpErr = "short circuit"; return; }
+  hpOhm = hp.rl * (hp.vs - v) / v;
+  float t = 1.0f / (1.0f / 298.15f + logf(hpOhm / hp.r25) / hp.beta) - 273.15f + hp.ofs;
+  if (t < -50 || t > 200) { hpT = NAN; hpErr = "reading out of range"; return; }
+  hpT = t; hpErr = "";
+  if (timeValid()) {
+    hpMinKey();
+    if (!hpAcc.tn || t > hpAcc.tmax) hpAcc.tmax = t;
+    hpAcc.tsum += t; hpAcc.tn++;
+  }
+}
+
+// ADS1115 single-shot: start a conversion every 2 s, read it ~12 ms later (128 SPS), so the loop never waits.
+// The range follows the signal (ADC02 gives only 0.1-1 V); a clipped reading is repeated at once on a wider range.
+void hpAdcTick(uint32_t ms) {
+  if (!hpConv) {
+    if (ms - hpAdcMs < 2000) return;
+    hpAdcMs = ms;
+    uint16_t c = 0x8000 | ((4 + hp.ch) << 12) | (hpPga << 9) | 0x0100 | 0x0080 | 0x0003;   // start, AINx vs GND, single-shot, 128 SPS, no comparator
+    if (adsWrite(1, c)) { hpConv = true; hpConvMs = ms; } else hpAdcFail();
+    return;
+  }
+  if (ms - hpConvMs < 12) return;
+  hpConv = false;
+  int16_t raw;
+  if (!adsRead(0, raw)) { hpAdcFail(); return; }
+  if (!hpAdcOk) addLog("Heat pump: ADS1115 answers again");
+  hpAdcFails = 0; hpAdcOk = true;
+  float v = raw * HP_FS[hpPga] / 32768.0f;
+  if (raw >= 32700 && hpPga > 0) { hpPga--; hpAdcMs = ms - 2000; return; }
+  int want = 0;
+  for (int i = 5; i >= 0; i--) if (HP_FS[i] >= fabsf(v) * 1.2f) { want = i; break; }
+  hpPga = want;
+  hpSetTemp(v);
+}
+
+void hpBegin() {
+  Wire.beginTransmission(HP_IN_ADDR);
+  Wire.write(0xFF);                  // all pins high = inputs (quasi-bidirectional)
+  if (Wire.endTransmission() != 0) Serial.println("WARNING: input expander (PCF8574 0x26) did not answer.");
+  Wire.beginTransmission(HP_ADC_ADDR);
+  if (Wire.endTransmission() != 0) Serial.println("WARNING: ADS1115 (0x48) did not answer.");
+}
+
+void hpTick() {
+  uint32_t ms = millis();
+  if (timeValid()) {
+    uint32_t now = nowT();
+    if (now - now % 60 != hpAcc.t) { hpMinKey(); hpRollup(); }
+  }
+  hpInTick(ms);
+  hpAdcTick(ms);
+}
+
 // ============================================================ polling
 void onPoll(bool ok) {
   if (ok) {
@@ -2226,7 +2497,10 @@ void handleConfigGet() {
   j += ",\"frostT\":"; j += tg.frostT; j += ",\"hot\":"; j += tg.evHot; j += ",\"hotT\":"; j += tg.hotT;
   j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"rate\":"; j += tg.rate;
   j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
-  j += "}}}";
+  j += "}},\"hp\":{\"ch\":"; j += hp.ch; j += ",\"vs\":"; jNum(j, hp.vs, 2); j += ",\"rl\":"; jNum(j, hp.rl, 0);
+  j += ",\"r25\":"; jNum(j, hp.r25, 0); j += ",\"beta\":"; jNum(j, hp.beta, 0); j += ",\"ofs\":"; jNum(j, hp.ofs, 1);
+  j += ",\"inv\":["; j += hp.inv1; j += ','; j += hp.inv2;
+  j += "]}}";
   sendJson(j);
 }
 
@@ -2364,6 +2638,21 @@ void handleConfigSet() {
     if (tgRejId && tgChatIdx(tgRejId) >= 0) tgRejId = 0;
     tgBackoff = 0; tgNextMs = millis(); tgPollMs = 0;
     addLog("Telegram saved (%s, %d chat%s)", tg.on ? "enabled" : "disabled", tgChatCount(), tgChatCount() == 1 ? "" : "s");
+    sendOk();
+    return;
+  } else if (sec == "hp") {
+    auto num = [](const char *k, float lo, float hi, float d) { float v = parseF(server.arg(k)); return isnan(v) ? d : constrain(v, lo, hi); };
+    HpCfg h = hp;
+    h.ch = server.arg("ch").toInt() == 2 ? 2 : 3;
+    h.vs = num("vs", 1, 6, 5); h.rl = num("rl", 10, 1e6, 200); h.r25 = num("r25", 100, 1e6, 10000);
+    h.beta = num("beta", 1000, 10000, 3950); h.ofs = roundf(num("ofs", -20, 20, 0) * 10) / 10;
+    h.inv1 = server.arg("inv1").toInt() ? 1 : 0; h.inv2 = server.arg("inv2").toInt() ? 1 : 0;
+    bool inv = h.inv1 != hp.inv1 || h.inv2 != hp.inv2;
+    hp = h;
+    saveHp();
+    if (inv) hpInOk = false;                      // the next read takes the new polarity without counting a change
+    hpConv = false; hpAdcMs = millis() - 2000;    // read the sensor again right away
+    addLog("Heat pump settings saved (%s, %.0f ohm to GND, NTC %.0f ohm B%.0f)", hp.ch == 3 ? "ADC02" : "ADC01", hp.rl, hp.r25, hp.beta);
     sendOk();
     return;
   } else { sendErr("unknown section"); return; }
@@ -2802,6 +3091,92 @@ void handleClear() {
   sendOk();
 }
 
+// ============================================================ web: heat pump
+void handleHp() {
+  uint32_t ms = millis();
+  String j = "{\"hw\":{\"in\":"; j += hpInOk || hpInFails < 5 ? 1 : 0; j += ",\"adc\":"; j += hpAdcOk ? 1 : 0; j += "},\"x\":[";
+  for (int i = 0; i < 2; i++) { if (i) j += ','; if (hpInOk) j += hpX[i]; else j += "null"; }
+  j += "],\"since\":[";
+  for (int i = 0; i < 2; i++) { if (i) j += ','; j += (ms - hpChgMs[i]) / 1000; }
+  j += "],\"t\":"; jNum(j, hpT, 1);
+  j += ",\"v\":"; jNum(j, hpV, 4);
+  j += ",\"ohm\":"; jNum(j, hpOhm, 0);
+  j += ",\"err\":\""; j += jsonEsc(hpErr); j += "\"}";
+  sendJson(j);
+}
+
+// range today | yday (1-minute slots), week (10 min), month (1 h). A point is
+// [minutes recorded, temp avg x10, temp max x10, X1 % ON, X2 % ON, X1 starts, X2 starts] or null.
+// ev = input changes in the range, newest first, up to HP_EV_MAX: [t, input 1|2, state]. Sent in chunks.
+void handleHpHist() {
+  if (!timeValid()) { sendErr("time not synced yet"); return; }
+  if (!fsOk) { sendErr("file system not available"); return; }
+  String r = server.arg("range");
+  uint32_t now = nowT(), t0, t1, step;
+  if (r == "yday") { t1 = dayStartOf(now); t0 = prevDay(t1); step = 60; }
+  else if (r == "week") { step = 600; t1 = now - now % 600 + 600; t0 = t1 - 1008 * 600; }
+  else if (r == "month") { step = 3600; t1 = now - now % 3600 + 3600; t0 = t1 - 720 * 3600; }
+  else { r = "today"; t0 = dayStartOf(now); t1 = nextDay(t0); step = 60; }
+  size_t n = (t1 - t0) / step;
+  std::vector<HpSlot> sl(n);        // about 26 KB for a day of minutes
+  for (auto &s : sl) s.tmax = NOVAL;
+  auto slot = [&](uint32_t t) -> HpSlot * { return t >= t0 && t < t1 ? &sl[(t - t0) / step] : nullptr; };
+  if (step < 3600)
+    eachHpMin(t0, t1, [&](const HpMin &x) {
+      HpSlot *s = slot(x.t); if (!s) return;
+      s->m++; s->x1s += x.x1s; s->x2s += x.x2s; s->x1n += x.x1n; s->x2n += x.x2n;
+      if (x.tavg != NOVAL) { s->ts += x.tavg; s->tn++; }
+      if (x.tmax > s->tmax) s->tmax = x.tmax;
+    });
+  else
+    eachHpHour(t0, t1, [&](const HpHour &x) {
+      HpSlot *s = slot(x.t); if (!s) return;
+      s->m += x.n; s->x1s += x.x1s; s->x2s += x.x2s; s->x1n += x.x1n; s->x2n += x.x2n;
+      if (x.tavg != NOVAL) { s->ts += (int32_t)x.tavg * x.n; s->tn += x.n; }
+      if (x.tmax > s->tmax) s->tmax = x.tmax;
+    });
+  static HpEv ring[HP_EV_MAX];      // newest HP_EV_MAX changes in the range
+  int rn = 0, rh = 0;
+  char p[24];
+  for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
+    pathHpEv(p, m);
+    readRecs(p, sizeof(HpEv), t0, t1, [&](const uint8_t *b) {
+      memcpy(&ring[rh], b, sizeof(HpEv)); rh = (rh + 1) % HP_EV_MAX; if (rn < HP_EV_MAX) rn++;
+    });
+  }
+
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String c; c.reserve(2200);
+  c = "{\"range\":\""; c += r; c += "\",\"t0\":"; c += t0; c += ",\"step\":"; c += step; c += ",\"now\":"; c += now; c += ",\"pts\":[";
+  for (size_t i = 0; i < n; i++) {
+    if (i) c += ',';
+    const HpSlot &s = sl[i];
+    if (!s.m) c += "null";
+    else {
+      double full = s.m * 60.0;
+      c += '['; c += s.m;
+      c += ','; if (s.tn) c += (int)lround((double)s.ts / s.tn); else c += "null";
+      c += ','; if (s.tmax != NOVAL) c += s.tmax; else c += "null";
+      c += ','; c += (int)min(100L, lround(100.0 * s.x1s / full));
+      c += ','; c += (int)min(100L, lround(100.0 * s.x2s / full));
+      c += ','; c += s.x1n; c += ','; c += s.x2n; c += ']';
+    }
+    if (c.length() > 2000) { server.sendContent(c); c = ""; }
+  }
+  c += "],\"ev\":[";
+  for (int k = 0; k < rn; k++) {
+    const HpEv &e = ring[(rh - 1 - k + HP_EV_MAX) % HP_EV_MAX];
+    if (k) c += ',';
+    c += '['; c += e.t; c += ','; c += e.in; c += ','; c += e.st; c += ']';
+    if (c.length() > 2000) { server.sendContent(c); c = ""; }
+  }
+  c += "]}";
+  server.sendContent(c);
+  server.sendContent("");
+}
+
 // ============================================================ web: pages
 void handleRoot() {
   server.sendHeader("Cache-Control", "no-cache");
@@ -2856,10 +3231,11 @@ void setup() {
   // pinMode must come before begin(): begin() then writes the start level (all off) in one I2C transaction
   for (int ch = 0; ch < 8; ch++) relays.pinMode(ch, OUTPUT, RELAY_OFF);
   if (!relays.begin()) Serial.println("WARNING: PCF8574 relay expander did not initialize.");
+  hpBegin();   // same I2C bus, started by relays.begin()
 
   fsOk = LittleFS.begin(true);
   if (fsOk) {
-    const char *dirs[] = {"/m", "/h", "/d", "/ir"};
+    const char *dirs[] = {"/m", "/h", "/d", "/ir", "/hpm", "/hph", "/hpe"};
     for (const char *d : dirs) if (!LittleFS.exists(d)) LittleFS.mkdir(d);
   } else {
     Serial.println("WARNING: LittleFS not available, history disabled.");
@@ -2904,6 +3280,8 @@ void setup() {
   server.on("/api/ir/learn", HTTP_POST, handleIrLearn);
   server.on("/api/tg", HTTP_GET, handleTgGet);
   server.on("/api/tg/test", HTTP_POST, handleTgTest);
+  server.on("/api/hp", HTTP_GET, handleHp);
+  server.on("/api/hp/hist", HTTP_GET, handleHpHist);
   server.begin();
   tgBegin();
 
@@ -2921,6 +3299,7 @@ void loop() {
   minuteTick();
   scanTick();
   splTick();
+  hpTick();
   tgTick();
   saveDesiredIfDirty();
 }
