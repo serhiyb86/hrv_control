@@ -104,6 +104,18 @@ input[type=number]{width:80px}
 #hp .temps{grid-template-columns:repeat(3,1fr);margin-bottom:12px}
 @media(max-width:700px){#hp .temps{grid-template-columns:1fr 1fr}}
 .big.on{color:var(--acc)}.big.alarm{color:var(--err)}
+/* ---- split ACs (IR) ---- */
+.seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden;flex-wrap:wrap}
+.seg button{border:0;background:#fff;padding:6px 10px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
+.seg button:last-child{border-right:0}
+.seg button.on{background:var(--acc);color:#fff}
+.seg button:disabled{opacity:.45;cursor:default}
+.pwr.sm{width:56px;height:56px;font-size:24px}
+details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:10}
+.modal.on{display:flex}
+.dlg{background:#fff;border-radius:10px;padding:16px;max-width:480px;width:calc(100% - 28px)}
+.dlg h3{margin:0 0 10px;font-size:15px}
 .toast{position:fixed;top:60px;right:14px;background:#16202a;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;display:none}
 </style></head><body>
 <header>
@@ -120,6 +132,7 @@ input[type=number]{width:80px}
   <button data-t="dash" class="on">Dashboard</button>
   <button data-t="settings">Unit settings</button>
   <button data-t="auto">Automation</button>
+  <button data-t="splits">Split ACs</button>
   <button data-t="energy">Energy</button>
   <button data-t="hp">Heat pump</button>
   <button data-t="tg">Telegram</button>
@@ -206,7 +219,20 @@ input[type=number]{width:80px}
       </table>
       <div class="mut" style="margin-top:6px">Efficiency = (SA − FR) / (RA − FR), supply side. Exhaust side = (RA − OA) / (RA − FR). Free cooling = 0.335 × supply airflow × (RA − FR) while the bypass is open. Power uses the airflow table in Energy.</div>
     </div>
+    <div class="card">
+      <h3>Split ACs <span class="reg">IR</span></h3>
+      <table id="splDash"></table>
+      <div class="row"><a href="#" onclick="show('splits');return false">Control and settings</a></div>
+    </div>
   </div>
+</section>
+
+<!-- ================= SPLIT ACs (IR) ================= -->
+<section class="tab" id="splits">
+  <div class="note">Each air conditioner has its own IR LED, wired through one board relay. To send, the controller closes that relay, sends the command on the IR output and opens the relay again.
+    IR is one-way: the controller shows the last command it sent. Changes made with the handheld remote are not seen; use <b>Send again</b> to bring an AC back to the shown state.</div>
+  <div class="grid" id="splGrid"></div>
+  <div class="row" style="margin-top:12px"><button class="btn" id="splAddBtn" onclick="splAdd()">+ Add air conditioner</button> <span class="mut" id="splFree"></span></div>
 </section>
 
 <!-- ================= SETTINGS ================= -->
@@ -453,6 +479,7 @@ input[type=number]{width:80px}
         <tr><td><label><input type="checkbox" id="tgEvFrost"> Frost risk: supply air (SA) below</label></td><td style="white-space:nowrap"><input type="number" id="tgFrostT" step="1" min="-20" max="20"> °C</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvHot"> Hot room: return air (RA) above</label></td><td style="white-space:nowrap"><input type="number" id="tgHotT" step="1" min="15" max="40"> °C</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvByp"> ByPass cond on / off</label></td><td class="mut">with the reason</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvSpl"> Split AC switched off by its off timer</label></td><td></td></tr>
         <tr><td>Same event at most once per</td><td style="white-space:nowrap"><input type="number" id="tgRate" min="0" max="240"> min</td></tr>
       </table>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
@@ -469,15 +496,19 @@ input[type=number]{width:80px}
       <h3>Bot commands</h3>
       <div style="overflow-x:auto"><table>
         <tr><th>Command</th><th>What it does</th></tr>
-        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · ByPass cond · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
-        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · ByPass cond · Refresh</td></tr>
+        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
+        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · ByPass cond · Split ACs · Refresh</td></tr>
         <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
         <tr><td><code>/bypass</code></td><td>ByPass cond: state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
+        <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
+          protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
+          recorded commands: one button per command<br>
+          off timer: 30 min · 1 h · 2 h · 4 h · Cancel</td></tr>
         <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far, or one line per day for the last 7 days</td></tr>
         <tr><td><code>/help</code></td><td>This list</td></tr>
       </table></div>
-      <div class="mut" style="margin-top:6px">The commands are also in Telegram's <b>Menu</b> button next to the text field, so nothing has to be typed. Every bot action is written to the log with the chat name.</div>
+      <div class="mut" style="margin-top:6px">The commands are also in Telegram's <b>Menu</b> button next to the text field, so nothing has to be typed. Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
     </div>
   </div>
 </section>
@@ -580,6 +611,11 @@ input[type=number]{width:80px}
   </div>
 </section>
 </main>
+<div class="modal" id="scanDlg"><div class="dlg">
+  <h3>Scan remote — <span id="scName"></span></h3>
+  <div id="scBody"></div>
+  <div class="row" id="scBtns" style="margin-top:12px"></div>
+</div></div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -627,6 +663,7 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
  if(t=='settings')renderSettings();
  if(t=='energy')loadEnergy();
  if(t=='hp')loadHp();
+ if(t=='splits')loadSplits();
  if(t=='tg')loadTg();
  if(t=='adv'){renderRegs();loadLog()}}
 $('nav').onclick=e=>{if(e.target.dataset.t)show(e.target.dataset.t)};
@@ -820,8 +857,118 @@ async function saveTimer(){
   TIMER.forEach((d,i)=>q['d'+i]=d.map(p=>p.join(',')).join(','));
   done(await call('/api/config',q),'Timer saved')}
 
-// ---------- helpers ----------
+// ---------- split ACs (IR) ----------
+const SPL_MODE=['Auto','Cool','Heat','Dry','Fan'],SPL_FAN=['Auto','Min','Low','Medium','High','Max'];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let SPL=null;const SPL_OPEN={},SPL_T={};
+const splU=id=>SPL&&SPL.list.find(u=>u.id==id);
+async function loadSplits(){const j=await get('/api/split');if(j&&j.list){SPL=j;renderSplits()}}
+function splTxt(u){if(!u.kind)return'IR not set up';
+  if(u.kind==2)return u.last?'last sent: '+u.last:'nothing sent yet';
+  const s=u.st;return s.on?`${SPL_MODE[s.mode]}${s.mode==4?'':' '+s.temp+' °C'} · fan ${SPL_FAN[s.fan].toLowerCase()}${s.swing?' · swing':''}`:'Off'}
+function splRelayOpts(cur){const r=[...SPL.free,...(cur?[cur]:[])].sort((a,b)=>a-b);
+  return r.map(x=>`<option value="${x}" ${x==cur?'selected':''}>Relay ${x}</option>`).join('')}
+function renderSplits(){if(!SPL)return;
+  // dashboard card
+  $('splDash').innerHTML=SPL.list.length?SPL.list.map(u=>`<tr><td><b>${esc(u.name)}</b></td><td class="mut">${esc(splTxt(u))}${u.offIn>=0?(u.offT?' · off at '+splOffAt(u):' · off timer set'):''}</td><td style="text-align:right">`+
+    (u.kind==1?`<label class="switch" title="On / off"><input type="checkbox" ${u.st.on?'checked':''} onchange="splPower(${u.id})"><span class="slider"></span></label>`:'')+
+    `</td></tr>`).join(''):'<tr><td class="mut">No air conditioners added yet.</td></tr>';
+  // tab: keep a settings panel the user is typing in
+  if(document.activeElement&&$('splGrid').contains(document.activeElement)&&document.activeElement.matches('input[type=text],input[type=time],select'))return;
+  $('splGrid').innerHTML=SPL.list.map(splCard).join('');
+  $('splAddBtn').disabled=!SPL.free.length;
+  $('splFree').textContent=SPL.free.length?`Free relays: ${SPL.free.join(', ')}`:'All relays are in use'+(SPL.acRelay?' (relay 1 is used by ByPass cond)':'')}
+function splCard(u){const id=u.id,s=u.st,on=u.kind==1&&!!s.on,dis=on?'':'disabled';
+  let h=`<div class="card"><h3>${esc(u.name)} <span class="reg">relay ${u.relay}${u.kind==1?' · '+esc(u.proto):u.kind==2?' · recorded':''}</span></h3>`;
+  if(!u.kind)h+=`<div class="note warn" style="margin-top:0">IR not set up. Open Settings below and scan the remote, or copy the IR settings from another air conditioner.</div>`;
+  else if(u.kind==1){
+    h+=`<div class="power"><button class="pwr sm ${on?'on':''}" onclick="splPower(${id})" title="On / off">⏻</button>`+
+      `<div><div class="big" style="font-size:22px">${on?SPL_MODE[s.mode]:'Off'}</div><div class="mut">${esc(splTxt(u))}</div></div></div>`+
+      `<div class="row" style="margin-top:10px"><div class="seg">${SPL_MODE.map((m,i)=>`<button class="${s.mode==i?'on':''}" ${dis} onclick="splSet(${id},'mode',${i})">${m}</button>`).join('')}</div></div>`+
+      `<div class="row"><button class="btn" ${on&&s.mode!=4&&s.temp>16?'':'disabled'} onclick="splSet(${id},'temp',${s.temp-1})">−</button>`+
+      `<span class="big" style="font-size:24px;min-width:74px;text-align:center">${s.mode==4?'--':s.temp}<span class="unit"> °C</span></span>`+
+      `<button class="btn" ${on&&s.mode!=4&&s.temp<30?'':'disabled'} onclick="splSet(${id},'temp',${s.temp+1})">+</button></div>`+
+      `<div class="row">Fan <select ${dis} onchange="splSet(${id},'fan',+this.value)">${SPL_FAN.map((f,i)=>`<option value="${i}" ${s.fan==i?'selected':''}>${f}</option>`).join('')}</select>`+
+      `<label><input type="checkbox" ${dis} ${s.swing?'checked':''} onchange="splSet(${id},'swing',this.checked?1:0)"> Swing</label></div>`}
+  else h+=`<div class="row">${u.cmds.map((c,i)=>`<button class="btn ${u.last==c?'pri':''}" onclick="splCmd(${id},${i})">${esc(c)}</button>`).join('')||'<span class="mut">No commands recorded yet.</span>'}</div>`;
+  if(u.kind==1&&on||u.kind==2&&u.offCmd>=0)h+=splOffRow(u);
+  if(u.kind)h+=`<div class="row mut">Last sent: ${u.ago<0?'never':dur(u.ago)+' ago'}`+
+    (u.kind==1?` <button class="btn" onclick="splSend(${id})" title="Send the shown state again, e.g. after the AC was changed with its own remote">Send again</button>`:'')+`</div>`;
+  // settings
+  const others=SPL.list.filter(o=>o.id!=id&&o.kind);
+  const ir=u.kind==1?`${esc(u.proto)}${u.model?', model '+esc(u.model):''} <span class="mut">— commands are built by the controller</span>`:
+    u.kind==2?`Recorded commands (${u.cmds.length})`:'<span class="mut">not set up</span>';
+  h+=`<details ${SPL_OPEN[id]?'open':''} ontoggle="SPL_OPEN[${id}]=this.open"><summary>Settings</summary>`+
+    `<table style="margin-top:6px"><tr><td>Name</td><td><input type="text" id="splN${id}" value="${esc(u.name)}" maxlength="23" style="width:100%"></td></tr>`+
+    `<tr><td>Relay</td><td><select id="splR${id}">${splRelayOpts(u.relay)}</select></td></tr>`+
+    `<tr><td>IR</td><td>${ir}</td></tr>`+
+    (u.kind==2?`<tr><td>Off command</td><td><select id="splOC${id}"><option value="-1">none (no off timer)</option>${u.cmds.map((c,i)=>`<option value="${i}" ${u.offCmd==i?'selected':''}>${esc(c)}</option>`).join('')}</select></td></tr>`:'')+`</table>`;
+  if(u.kind==2)h+=`<table style="margin-top:6px"><tr><th>Recorded command</th><th></th></tr>`+u.cmds.map((c,i)=>`<tr><td>${esc(c)}</td><td style="text-align:right;white-space:nowrap">`+
+    `<button class="btn" onclick="splCmd(${id},${i})">Send</button> <button class="btn" title="Delete" onclick="splCmdDel(${id},${i})">✕</button></td></tr>`).join('')+`</table>`;
+  h+=`<div class="row"><button class="btn pri" onclick="splSave(${id})">Save</button>`+
+    `<button class="btn" onclick="splScan(${id})">${u.kind==2?'Record command':'Scan remote'}</button>`+
+    (others.length?`<select id="splC${id}">${others.map(o=>`<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select><button class="btn" onclick="splCopy(${id})">Copy IR</button>`:'')+
+    `<span style="flex:1"></span><button class="btn dng" onclick="splDel(${id})">Delete</button></div></details></div>`;
+  return h}
+// off timer: "in N min" or "at HH:MM" (the next time it comes); turning the AC off by hand cancels it
+const SPL_OFF=[30,60,90,120,180,240,360,480],SPL_AT={};
+const splOffAt=u=>{const t=new Date(u.offT*1000);return hm(t.getHours()*60+t.getMinutes())};
+const splLeft=s=>{const m=Math.ceil(s/60);return m<60?m+' min':Math.floor(m/60)+' h'+(m%60?' '+m%60+' min':'')};
+function splOffRow(u){const id=u.id;
+  if(u.offIn>=0)return`<div class="row"><span class="flag on">Turns off${u.offT?' at '+splOffAt(u):''}</span><span class="mut">in ${splLeft(u.offIn)}</span>`+
+    `<button class="btn" onclick="splOffSet(${id},{min:0})">Cancel</button></div>`;
+  const at=!!SPL_AT[id];
+  return`<div class="row">Turn off <select onchange="splOffPick(${id},this.value)"><option value="">never</option>`+
+    SPL_OFF.map(m=>`<option value="${m}">in ${m<60?m+' min':m/60+' h'}</option>`).join('')+`<option value="at" ${at?'selected':''}>at time…</option></select>`+
+    (at?`<input type="time" id="splAt${id}" value="23:00"><button class="btn pri" onclick="splOffSet(${id},{at:toMin($('splAt${id}').value)})">Set</button>`:'')+`</div>`}
+function splOffPick(id,v){if(v=='at'){SPL_AT[id]=true;document.activeElement?.blur();renderSplits();$('splAt'+id)?.focus();return}
+  SPL_AT[id]=false;if(v)splOffSet(id,{min:+v})}
+async function splOffSet(id,q){const u=splU(id);document.activeElement?.blur();
+  if(done(await call('/api/split/offtimer',{id,...q}),q.min===0?'Off timer cancelled':`${u.name} will turn off`))SPL_AT[id]=false;
+  await loadSplits()}
+// controls: the change shows at once and is sent 0.6 s after the last click, so − − − sends one command
+function splSet(id,k,v){const u=splU(id);if(!u)return;u.st[k]=v;renderSplits();clearTimeout(SPL_T[id]);SPL_T[id]=setTimeout(()=>splSend(id),600)}
+function splPower(id){const u=splU(id);if(!u)return;u.st.on=u.st.on?0:1;clearTimeout(SPL_T[id]);return splSend(id)}
+async function splSend(id){const u=splU(id);if(!u)return;done(await call('/api/split/send',{id,...u.st}));await loadSplits()}
+async function splCmd(id,i){const u=splU(id);done(await call('/api/split/send',{id,cmd:i}),`${u.name}: “${u.cmds[i]}” sent`);await loadSplits()}
+async function splCmdDel(id,i){const u=splU(id);if(!confirm(`Delete the recorded command “${u.cmds[i]}”?`))return;done(await call('/api/split/cmddel',{id,cmd:i}));await loadSplits()}
+async function splSave(id){if(done(await call('/api/split/cfg',{id,name:$('splN'+id).value,relay:$('splR'+id).value,...($('splOC'+id)?{offCmd:$('splOC'+id).value}:{})}),'Saved')){document.activeElement?.blur();await loadSplits()}}
+async function splAdd(){const r=SPL.free[0],n=SPL.list.length+1;
+  const j=await call('/api/split/cfg',{id:-1,name:'Air conditioner '+n,relay:r});
+  if(done(j,`Added on relay ${r} — set the name and scan the remote`)){SPL_OPEN[j.id]=true;await loadSplits()}}
+async function splDel(id){const u=splU(id);if(!confirm(`Delete “${u.name}” and its IR settings? Relay ${u.relay} becomes free.`))return;
+  if(done(await call('/api/split/del',{id}),'Deleted'))await loadSplits()}
+async function splCopy(id){const u=splU(id),f=splU(+$('splC'+id).value);
+  if(u.kind&&!confirm(`Replace the IR settings of “${u.name}” with those of “${f.name}”?`))return;
+  if(done(await call('/api/split/copy',{id,from:f.id}),`IR copied from ${f.name}`))await loadSplits()}
+// scan dialog
+const SCAN={id:-1,t:0};
+async function splScan(id){const u=splU(id);SCAN.id=id;$('scName').textContent=u.name;$('scanDlg').classList.add('on');
+  if(!done(await call('/api/ir/scan'))){splScanClose();return}scanPoll()}
+async function scanPoll(){clearTimeout(SCAN.t);if(SCAN.id<0)return;const j=await get('/api/ir/scan');if(SCAN.id<0)return;
+  renderScan(j);if(j.st==1)SCAN.t=setTimeout(scanPoll,500)}
+async function splScanClose(){clearTimeout(SCAN.t);SCAN.id=-1;$('scanDlg').classList.remove('on');await call('/api/ir/stop')}
+function renderScan(j){const u=splU(SCAN.id);if(!u)return;
+  const again=`<button class="btn" onclick="splScan(${u.id})">Scan again</button>`,close=`<button class="btn" onclick="splScanClose()">Close</button>`;
+  const learn=`<div class="row">Command name <input type="text" id="scCmd" maxlength="23" placeholder="e.g. Cool 24 °C" style="flex:1"></div>`;
+  let b='',btn='';
+  if(j.st==1){b=`<div class="note" style="margin-top:0">Point the remote at the controller (IR receiver on the board) and press one button, for example ON in cool mode at 24 °C.</div>`+
+    `<div class="big" style="font-size:22px">Listening… <span class="unit">${j.left} s</span></div>`;btn=close}
+  else if(j.st==3){b=`<div class="note warn" style="margin-top:0">Nothing received in 15 s. Hold the remote closer to the controller and try again.</div>`;btn=again+close}
+  else if(j.st==2&&j.res){const r=j.res;
+    b=`<table><tr><td>Protocol</td><td><b>${esc(r.proto)}</b>${r.model?', model '+esc(r.model):''}</td></tr>`+
+      (r.known?`<tr><td>Decoded</td><td>${esc(r.desc)}</td></tr>`:'')+`<tr><td>Signal</td><td>${r.bits?r.bits+' bits, ':''}${r.len} pulses</td></tr></table>`;
+    if(r.known){b+=`<div class="note">The controller knows this protocol and can build every command (on/off, mode, temperature, fan, swing) for “${esc(u.name)}”.</div>`;
+      btn=`<button class="btn pri" onclick="scanUse()">Use ${esc(r.proto)} for ${esc(u.name)}</button>`+again+close+
+        `<details style="width:100%"><summary>Save this signal as a recorded command instead</summary>${learn}<div class="row"><button class="btn" onclick="scanLearn()">Save command</button></div></details>`}
+    else{b+=`<div class="note warn">This protocol is not recognised. Save the signal as a recorded command and the controller will send it unchanged. Record one command for each state you need (for example Off, Cool 24 °C, Heat 22 °C).</div>`+learn+
+        (u.kind==1?`<div class="mut">“${esc(u.name)}” switches from ${esc(u.proto)} to recorded commands.</div>`:'');
+      btn=`<button class="btn pri" onclick="scanLearn()">Save command</button>`+again+close}}
+  $('scBody').innerHTML=b;$('scBtns').innerHTML=btn}
+async function scanUse(){const id=SCAN.id;if(done(await call('/api/ir/use',{id}),'IR protocol set')){SPL_OPEN[id]=false;splScanClose();await loadSplits()}}
+async function scanLearn(){const id=SCAN.id,n=$('scCmd').value.trim();if(!n){toast('Enter a command name');$('scCmd').focus();return}
+  if(done(await call('/api/ir/learn',{id,name:n}),`Command “${n}” saved`)){splScanClose();await loadSplits()}}
+setInterval(()=>{if((TAB=='splits'||TAB=='dash')&&!document.hidden&&SCAN.id<0)loadSplits()},30000);
 
 // ---------- config load ----------
 async function loadConfig(){
@@ -834,7 +981,7 @@ async function loadConfig(){
   $('timerOn').checked=!!c.tmr.on;$('rev').value=c.tmr.rev;TIMER=c.tmr.d.map(d=>d.map(p=>p.slice()));renderTimer();
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
-  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);fillHp(c.hp)}
+  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);fillHp(c.hp);loadSplits()}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}
@@ -1140,7 +1287,7 @@ function fillTg(t){if(!t)return;
   TGCH=t.chats.map(c=>c.slice());renderTgChats();
   const e=t.ev,ck=(id,v)=>$(id).checked=!!v;
   ck('tgEvLink',e.link);ck('tgEvBoot',e.boot);ck('tgEvSens',e.sens);ck('tgEvWall',e.wall);ck('tgEvFrost',e.frost);ck('tgEvHot',e.hot);
-  ck('tgEvByp',e.byp);$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
+  ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
   ck('tgRepOn',t.rep.on);$('tgRepAt').value=hm(t.rep.at)}
 // Rows: the listed chats plus one empty row for typing an ID by hand (while there is room)
 function readTgChats(){const r=[];for(let i=0;$('tgId'+i);i++){const id=$('tgId'+i).value.trim(),nm=$('tgNm'+i).value.trim();
@@ -1173,7 +1320,7 @@ async function saveTg(){readTgChats();
   const q={section:'tg',on:$('tgOn').checked?1:0,tok:$('tgTok').value.trim(),poll:$('tgPoll').value,
     link:+$('tgEvLink').checked,boot:+$('tgEvBoot').checked,sens:+$('tgEvSens').checked,sensMin:$('tgSensMin').value,wall:+$('tgEvWall').checked,
     frost:+$('tgEvFrost').checked,frostT:$('tgFrostT').value,hot:+$('tgEvHot').checked,hotT:$('tgHotT').value,
-    byp:+$('tgEvByp').checked,rate:$('tgRate').value,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
+    byp:+$('tgEvByp').checked,spl:+$('tgEvSpl').checked,rate:$('tgRate').value,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
   TGCH.forEach((c,i)=>{q['id'+i]=c[0];q['nm'+i]=c[1]});
   if(done(await call('/api/config',q),'Telegram saved')){await loadConfig();loadTg()}}
 async function tgTest(){if(done(await call('/api/tg/test'),'Test message sent'))loadTg()}

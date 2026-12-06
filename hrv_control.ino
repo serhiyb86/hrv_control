@@ -1,12 +1,13 @@
 // HRV controller for Cooper&Hunter CH-HRV3.5KDC over Modbus RTU (RS485)
-// Board: HKL-EA8 (ESP32 + LAN8720 Ethernet + PCF8574 relays + RS485), Arduino-ESP32 core 3.x / 4.0
-// Libraries: PCF8574 (Renzo Mischianti)
+// Board: HKL-EA8 (ESP32 + LAN8720 Ethernet + PCF8574 relays + RS485 + IR), Arduino-ESP32 core 3.x / 4.0
+// Libraries: PCF8574 (Renzo Mischianti), IRremoteESP8266 (2.9.0)
 //
 // Web UI: http://192.168.1.200/
 //   Dashboard     - temperatures, power, fan speeds, status and error bits
 //   Unit settings - bypass, defrost, CO2 setpoint (registers 2..7), Modbus address
 //   Automation    - auto-restart after power loss, ByPass cond (free cooling by bypass, relay 1),
 //                   fan rules by temperature, weekly timer
+//   Split ACs     - air conditioners over IR (one relay each), in-app remote scan, off timer
 //   Energy        - heat kept / lost, history charts, CSV, clear history
 //   Heat pump     - debug charts: X1 LP and X2 compressor inputs, compressor NTC (ADS1115), input change log
 //   Advanced      - link settings, raw register access, log
@@ -33,6 +34,11 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRac.h>
+#include <IRutils.h>
 #include <NetworkClientSecure.h>
 #include <HTTPClient.h>
 #include "page.h"
@@ -63,6 +69,9 @@ bool relayState[8] = {false};
 #define RS485_RX 14
 #define RS485_TX 13
 #define RS485_DE -1   // GPIO for manual DE/RE, -1 = auto-direction transceiver
+
+#define IR_TX_PIN 32  // board IR sender (vendor demo 09_IR_SendDemo)
+#define IR_RX_PIN 33  // board IR receiver (vendor demo 12.IR_receive_code)
 
 // Heat pump debug inputs (vendor schematic HKL-EA8-V3.0.02): optocoupler inputs X1..X8 on a second PCF8574
 // (P0..P7, pin low while the contact is closed), analog inputs on an ADS1115: ADC01 terminal = AIN2 (0-5 V),
@@ -129,6 +138,24 @@ struct AcCfg {
   uint16_t hold, from, to;   // min hold time (min); allowed hours, minutes of the day (from > to runs past midnight)
 };
 
+// Split ACs over IR. Each AC has its own IR LED wired through one board relay.
+// One NVS key per AC ("spl0".."spl7"), so saving one AC writes only its own ~640 bytes.
+// Recorded commands are raw timings (uint16 µs, mark/space) in LittleFS: /ir/<ac>_<cmd>.bin
+const uint32_t SPL_MAGIC = 0x53504C31;   // "SPL1"
+const int SPL_MAX = 8, SPL_MAX_CMD = 12, SPL_STR = 48;   // one AC per relay; names up to 47 bytes (UTF-8)
+struct SplitSt { uint8_t on, mode, temp, fan, swing; };  // mode 0 auto 1 cool 2 heat 3 dry 4 fan (= stdAc::opmode_t); fan 0 auto .. 5 max (= stdAc::fanspeed_t)
+struct SplitUnit {
+  uint32_t magic;
+  uint8_t relay;                 // 1..8, 0 = slot not used
+  uint8_t kind;                  // 0 IR not set up, 1 protocol (commands built by the library), 2 recorded commands
+  int16_t proto, model;          // decode_type_t and model, kind 1
+  int8_t offCmd; uint8_t nCmd;   // recorded command the off timer sends (-1 none); number of recorded commands
+  char name[SPL_STR];
+  char cmd[SPL_MAX_CMD][SPL_STR];
+  SplitSt st;                    // last state sent, kind 1
+};
+struct SplitRun { uint32_t txMs, offAtMs, dirtyMs; int8_t last; bool tx, offSet, dirty; };   // runtime only, not stored
+struct ScanRes { bool known = false; int16_t proto = -1, model = -1; uint16_t bits = 0; String desc; std::vector<uint16_t> raw; };
 
 // Telegram bot. Own NVS key "tg", so cfg is untouched. The token never leaves the controller (GET shows it masked).
 const uint32_t TG_MAGIC = 0x54473032;   // "TG02" (10 chats); "TG01" had 3 and is migrated on load
@@ -140,7 +167,7 @@ template <int N> struct TgCfgT {
   char tok[TG_TOK];
   int64_t chat[N];                 // allowed chat IDs (negative for groups), 0 = empty slot
   char name[N][TG_NAME];           // used in replies and log lines (UTF-8)
-  uint8_t evLink, evBoot, evSens, evWall, evFrost, evHot, evByp, evSpl;   // notifications on/off (evSpl: split ACs, removed; kept for the NVS layout)
+  uint8_t evLink, evBoot, evSens, evWall, evFrost, evHot, evByp, evSpl;   // notifications on/off
   uint8_t sensMin, rate;           // sensor error after N min; the same event at most once per N min (0 = no limit)
   int8_t frostT, hotT;             // SA below / RA above, °C
   uint8_t repOn; uint16_t repAt;   // daily summary; minutes of the day
@@ -150,6 +177,7 @@ typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migrat
 // Outgoing request. kind 0 sendMessage, 1 editMessageText (msgId), 2 answerCallbackQuery (cbId, text = toast),
 // 3 setMyCommands (text = JSON body). kb = inline keyboard rows (JSON array), empty for none.
 struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; };
+struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a chat (kind 1), sent with [Send]
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -234,6 +262,18 @@ String acWhy = "disabled";
 bool acManOff = false, acTurnedOn = false;   // unit switched off by hand; ByPass cond switched the unit on
 uint32_t acSinceMs = 0, acSwitchMs = 0;      // last relay change (for the UI / for the hold time)
 
+IRac irac(IR_TX_PIN);
+IRsend irsend(IR_TX_PIN);
+IRrecv irrecv(IR_RX_PIN, 1024, 50, true);   // big buffer and 50 ms gap: AC frames are long
+decode_results irRes;
+SplitUnit spl[SPL_MAX];
+SplitRun splRun[SPL_MAX];
+uint8_t scanSt = 0;                          // 0 idle, 1 listening, 2 got a signal, 3 nothing received
+uint32_t scanMs = 0;
+const uint32_t SCAN_MS = 15000;
+ScanRes scanRes;
+const char *SPL_MODE[] = {"auto", "cool", "heat", "dry", "fan"};
+const char *SPL_FAN[] = {"auto", "min", "low", "medium", "high", "max"};
 
 TgCfg tg;
 NetworkClientSecure tgTls;
@@ -247,6 +287,7 @@ TgMsg tgQ[TG_QN]; int tgQHead = 0, tgQLen = 0;
 int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that wrote but is not allowed (RAM only)
 bool tgCmdsDue = true;                       // register the command list (Menu button) after boot / token change
 uint32_t tgActiveMs = 0;                     // last update received: poll every second for a minute after it
+TgPend tgPend[TG_CHATS];
 
 HpCfg hp;
 bool hpInOk = false, hpAdcOk = true, hpConv = false;  // input states valid; ADS1115 answers; conversion started
@@ -790,11 +831,185 @@ String acApply(AcCfg a, const char *src) {
   a.tgt = constrain(a.tgt, 10, 35); a.d = constrain(a.d, 0, 15); a.hyst = constrain(a.hyst, 0, 5);
   a.hold = constrain(a.hold, 0, 240); a.from %= 1440; a.to %= 1440;
   if (a.hrs && a.from == a.to) return "start and end time must differ";
+  int s = splOfRelay(AC_RELAY);
+  if (a.on && s >= 0) return String("relay 1 is used by split AC ") + spl[s].name;
   ac = a;
   saveAc();
   addLog("%s: ByPass cond saved (%s, desired %d °C, delta %d °C)", src, ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
   acTick();
   return "";
+}
+
+// ============================================================ split ACs (IR)
+// To send to one AC: close its relay, wait for the contacts, send on the IR output, open the relay.
+// Only one relay is closed at a time. A send blocks for about 100-300 ms.
+bool splUsed(int i) { return spl[i].relay != 0; }
+
+int splOfRelay(int ch) {   // ch 0..7 -> AC index or -1
+  for (int i = 0; i < SPL_MAX; i++) if (splUsed(i) && spl[i].relay == ch + 1) return i;
+  return -1;
+}
+
+// relay 1..8 used by ByPass cond or by another AC
+bool relayTaken(int relay, int except) {
+  if (relay == AC_RELAY + 1 && ac.on) return true;
+  int i = splOfRelay(relay - 1);
+  return i >= 0 && i != except;
+}
+
+void splKey(char *k, int i) { snprintf(k, 8, "spl%d", i); }
+void cmdPath(char *b, int i, int c) { snprintf(b, 24, "/ir/%d_%d.bin", i, c); }
+
+void splSave(int i) {
+  char k[8]; splKey(k, i);
+  if (splUsed(i)) prefs.putBytes(k, &spl[i], sizeof(SplitUnit));
+  else prefs.remove(k);
+  splRun[i].dirty = false;
+}
+
+void splLoad() {
+  for (int i = 0; i < SPL_MAX; i++) {
+    char k[8]; splKey(k, i);
+    memset(&spl[i], 0, sizeof(SplitUnit));
+    splRun[i] = {0, 0, 0, -1, false, false, false};
+    if (prefs.getBytesLength(k) == sizeof(SplitUnit)) prefs.getBytes(k, &spl[i], sizeof(SplitUnit));
+    SplitUnit &u = spl[i];
+    if (u.magic != SPL_MAGIC || u.relay > 8 || u.kind > 2) { memset(&u, 0, sizeof u); continue; }
+    u.name[SPL_STR - 1] = 0;
+    if (u.nCmd > SPL_MAX_CMD) u.nCmd = SPL_MAX_CMD;
+    for (int c = 0; c < SPL_MAX_CMD; c++) u.cmd[c][SPL_STR - 1] = 0;
+    if (u.offCmd >= u.nCmd) u.offCmd = -1;
+  }
+}
+
+void splDirty(int i) { splRun[i].dirty = true; splRun[i].dirtyMs = millis(); }
+
+void splDelFiles(int i) {
+  if (!fsOk) return;
+  char p[24];
+  for (int c = 0; c < SPL_MAX_CMD; c++) { cmdPath(p, i, c); if (LittleFS.exists(p)) LittleFS.remove(p); }
+}
+
+String protoName(int16_t p) { return typeToString((decode_type_t)p); }
+String modelName(int16_t p, int16_t m) {
+  if (m <= 0) return "";
+  String s = irutils::modelToStr((decode_type_t)p, m);
+  return s == "UNKNOWN" ? String() : s;
+}
+
+String splStateTxt(const SplitSt &s) {
+  if (!s.on) return "off";
+  String t = SPL_MODE[s.mode];
+  if (s.mode != 4) { t += ' '; t += s.temp; t += " °C"; }
+  t += ", fan "; t += SPL_FAN[s.fan];
+  if (s.swing) t += ", swing";
+  return t;
+}
+
+void irBegin(int i) { setRelay(spl[i].relay - 1, true); delay(30); }   // let the relay contacts settle
+void irEnd(int i) {
+  delay(5);
+  setRelay(spl[i].relay - 1, false);
+  splRun[i].txMs = millis(); splRun[i].tx = true;
+}
+
+bool splSendState(int i, const SplitSt &s, const char *src) {
+  SplitUnit &u = spl[i];
+  stdAc::state_t st;
+  IRac::initState(&st);
+  st.protocol = (decode_type_t)u.proto; st.model = u.model;
+  st.power = s.on; st.mode = (stdAc::opmode_t)s.mode;
+  st.degrees = s.temp; st.celsius = true;
+  st.fanspeed = (stdAc::fanspeed_t)s.fan;
+  st.swingv = s.swing ? stdAc::swingv_t::kAuto : stdAc::swingv_t::kOff;
+  irBegin(i);
+  bool ok = irac.sendAc(st, nullptr);
+  irEnd(i);
+  if (!ok) { addLog("%s: IR %s: %s cannot build this command", src, u.name, protoName(u.proto).c_str()); return false; }
+  u.st = s; splDirty(i);
+  if (!s.on) splRun[i].offSet = false;
+  addLog("%s: IR %s (relay %u): %s %s", src, u.name, u.relay, protoName(u.proto).c_str(), splStateTxt(s).c_str());
+  return true;
+}
+
+bool splSendCmd(int i, int c, const char *src) {
+  SplitUnit &u = spl[i];
+  char p[24]; cmdPath(p, i, c);
+  File f = fsOk ? LittleFS.open(p, "r") : File();
+  if (!f) { addLog("%s: IR %s: command \"%s\" file missing", src, u.name, u.cmd[c]); return false; }
+  size_t n = f.size() / 2;
+  std::vector<uint16_t> b(n);
+  bool ok = n > 0 && f.read((uint8_t *)b.data(), n * 2) == n * 2;
+  f.close();
+  if (!ok) { addLog("%s: IR %s: command \"%s\" cannot be read", src, u.name, u.cmd[c]); return false; }
+  irBegin(i);
+  irsend.sendRaw(b.data(), n, 38);   // 38 kHz: the receive side does not report the carrier
+  irEnd(i);
+  splRun[i].last = c;
+  if (c == u.offCmd) splRun[i].offSet = false;
+  addLog("%s: IR %s (relay %u): \"%s\"", src, u.name, u.relay, u.cmd[c]);
+  return true;
+}
+
+// Off timer (web and Telegram). It needs something to send: kind 1 must be on, kind 2 needs the off command.
+String splOffCheck(int i) {
+  const SplitUnit &u = spl[i];
+  if (u.kind == 1) return u.st.on ? "" : "the AC is off";
+  if (u.kind == 2) return u.offCmd >= 0 ? "" : "set the off command first";
+  return "IR not set up";
+}
+void splOffTimer(int i, uint32_t sec, const char *src) {   // sec 0 cancels
+  SplitRun &r = splRun[i];
+  if (!sec) { r.offSet = false; addLog("%s: split AC %s: off timer cancelled", src, spl[i].name); return; }
+  r.offSet = true; r.offAtMs = millis() + sec * 1000UL;
+  addLog("%s: split AC %s: off timer in %lu min", src, spl[i].name, (unsigned long)((sec + 59) / 60));
+}
+
+// off timer and delayed saving of the sent state
+void splTick() {
+  for (int i = 0; i < SPL_MAX; i++) {
+    if (!splUsed(i)) continue;
+    SplitRun &r = splRun[i];
+    if (r.offSet && (int32_t)(millis() - r.offAtMs) >= 0) {
+      r.offSet = false;
+      if (spl[i].kind == 1 && spl[i].st.on) { SplitSt s = spl[i].st; s.on = 0; splSendState(i, s, "Off timer"); }
+      else if (spl[i].kind == 2 && spl[i].offCmd >= 0) splSendCmd(i, spl[i].offCmd, "Off timer");
+    }
+    if (r.dirty && millis() - r.dirtyMs > 10000) splSave(i);
+  }
+}
+
+void scanStop() {
+  if (scanSt == 1) irrecv.disableIRIn();
+  scanSt = 0;
+}
+
+void scanStart() {
+  if (scanSt == 1) irrecv.disableIRIn();
+  scanRes = ScanRes();
+  irrecv.enableIRIn();
+  scanSt = 1; scanMs = millis();
+}
+
+// The receiver only runs during a scan. It works from an interrupt, so the web server keeps running.
+void scanTick() {
+  if (scanSt != 1) return;
+  if (irrecv.decode(&irRes)) {
+    irrecv.disableIRIn();
+    ScanRes r;
+    r.proto = irRes.decode_type; r.bits = irRes.bits;
+    uint16_t *raw = resultToRawArray(&irRes);
+    uint16_t n = getCorrectedRawLength(&irRes);
+    r.raw.assign(raw, raw + n);
+    delete[] raw;
+    stdAc::state_t st;
+    r.known = IRac::isProtocolSupported(irRes.decode_type) && IRAcUtils::decodeToState(&irRes, &st);
+    if (r.known) { r.model = st.model; r.desc = IRAcUtils::resultAcToString(&irRes); }
+    scanRes = r; scanSt = 2;
+    addLog("IR scan: %s, %u bits, %u pulses%s", protoName(r.proto).c_str(), r.bits, n, r.known ? "" : " (not decoded)");
+    return;
+  }
+  if (millis() - scanMs >= SCAN_MS) { irrecv.disableIRIn(); scanSt = 3; }
 }
 
 // ============================================================ Telegram bot
@@ -1047,9 +1262,9 @@ void tgSendNext() {
 // The Menu button next to the text field
 void tgRegisterCommands() {
   static const char *const C[][2] = {
-    {"menu", "Main menu"}, {"status", "Unit state, temperatures, ByPass cond"},
+    {"menu", "Main menu"}, {"status", "Unit state, temperatures, ByPass cond, split ACs"},
     {"on", "Switch the unit on"}, {"off", "Switch the unit off"}, {"speed", "Fan speed: /speed 5 or /speed 5 4"},
-    {"bypass", "ByPass cond (free cooling by bypass)"},
+    {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"},
     {"today", "Energy report for today"}, {"week", "Energy report for the last 7 days"}, {"help", "List of commands"}};
   String b = "{\"commands\":[";
   for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
@@ -1102,6 +1317,15 @@ String tgAcState() {
   return String(S[acSt & 3]) + " — " + acWhy;
 }
 
+String tgSplLine(int i) {
+  const SplitUnit &u = spl[i];
+  String s = u.kind == 1 ? splStateTxt(u.st)
+           : u.kind == 2 ? (splRun[i].last >= 0 ? String("last \"") + u.cmd[splRun[i].last] + "\"" : String("—"))
+           : String("IR not set up");
+  if (splRun[i].offSet) s += " · off in " + tgDur((splRun[i].offAtMs - millis()) / 1000);
+  return s;
+}
+
 String tgUpdated() {
   if (!timeValid()) return "";
   struct tm tm; localTm(nowT(), tm);
@@ -1135,6 +1359,7 @@ String tgStatusTxt() {
     }
   } else t += "\n⏱ Timer off";
   t += "\n🌬 ByPass cond: " + tgAcState();
+  for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
 }
 
@@ -1173,13 +1398,22 @@ String tgReportWeek() {
 const char TG_HELP[] =
   "Commands (also in the Menu button):\n"
   "/menu — main menu\n"
-  "/status — unit, temperatures, ByPass cond\n"
+  "/status — unit, temperatures, ByPass cond, split ACs\n"
   "/on, /off — switch the unit\n"
   "/speed 5 or /speed 5 4 — fan speed (supply, exhaust), levels 0–10\n"
   "/bypass — ByPass cond (free cooling by bypass)\n"
-  "/today, /week — energy reports";
+  "/split — split ACs remote\n"
+  "/today, /week — energy reports\n\n"
+  "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
 
-// Shows screen scr ("m", "st", "b", "bh", "td", "wk", "help") as a new message (msgId 0) or in place
+void tgPendInit(int k, int i) {
+  tgPend[k].ac = i; tgPend[k].st = spl[i].st;
+  if (tgPend[k].st.temp < 16 || tgPend[k].st.temp > 30) tgPend[k].st.temp = 24;
+  if (tgPend[k].st.mode > 4) tgPend[k].st.mode = 1;
+  if (tgPend[k].st.fan > 5) tgPend[k].st.fan = 0;
+}
+
+// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "td", "wk", "help") as a new message (msgId 0) or in place
 void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
   String t, kb, back = tgB("« Menu", "m");
   if (scr == "st") {
@@ -1187,7 +1421,7 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB("On", "on") + "," + tgB("Off", "off"));
     kbRow(kb, tgB("Supply −", "s-") + "," + tgB("Supply +", "s+"));
     kbRow(kb, tgB("Exhaust −", "e-") + "," + tgB("Exhaust +", "e+"));
-    kbRow(kb, tgB("🌬 ByPass cond", "b"));
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
     kbRow(kb, tgB("🔄 Refresh", "st") + "," + back);
   } else if (scr == "b") {
     t = String("🌬 ByPass cond: ") + (ac.on ? "enabled" : "disabled");
@@ -1212,6 +1446,47 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB("To −1 h", "bh:u-") + "," + tgB("To +1 h", "bh:u+"));
     kbRow(kb, ac.hrs ? tgB("Any time", "bh:x") : tgB("Only these hours", "bh:x"));
     kbRow(kb, tgB("« ByPass cond", "b"));
+  } else if (scr == "sp") {
+    t = "❄️ Split ACs";
+    int n = 0;
+    for (int i = 0; i < SPL_MAX; i++) {
+      if (!splUsed(i)) continue;
+      n++;
+      kbRow(kb, tgB(utf8Cut(String(spl[i].name) + " · " + tgSplLine(i), 60), "sp:" + String(i)));
+    }
+    t += n ? "\nTap an AC to open its remote." : "\nNo split ACs yet. Add them on the Split ACs tab of the web UI.";
+    kbRow(kb, tgB("🔄 Refresh", "sp") + "," + back);
+  } else if (scr.startsWith("sp:")) {
+    int i = scr.substring(3).toInt();
+    const SplitUnit &u = spl[i];
+    String c = "sp:" + String(i) + ":";
+    t = String("❄️ ") + u.name + " (relay " + u.relay + ")";
+    if (u.kind == 1) {
+      if (tgPend[k].ac != i) tgPendInit(k, i);
+      const TgPend &p = tgPend[k];
+      SplitSt s = p.st; s.on = 1;
+      t += "\nSent: " + splStateTxt(u.st);
+      t += "\nOn / Send sends: " + splStateTxt(s);
+      kbRow(kb, tgB("On", c + "on") + "," + tgB("Off", c + "off"));
+      kbRow(kb, tgB(String("Mode: ") + SPL_MODE[p.st.mode] + " ▸", c + "m") + "," + tgB(String("Fan: ") + SPL_FAN[p.st.fan] + " ▸", c + "f"));
+      kbRow(kb, tgB("Temp −", c + "t-") + "," + tgB(String(p.st.temp) + " °C", c + "x") + "," + tgB("Temp +", c + "t+"));
+      kbRow(kb, tgB(String("Swing: ") + (p.st.swing ? "on" : "off") + " ▸", c + "w") + "," + tgB("📤 Send", c + "go"));
+    } else if (u.kind == 2) {
+      if (splRun[i].last >= 0) t += String("\nLast sent: \"") + u.cmd[splRun[i].last] + "\"";
+      String row; int inRow = 0;
+      for (int j = 0; j < u.nCmd; j++) {
+        if (inRow) row += ',';
+        row += tgB(u.cmd[j], c + "c:" + String(j));
+        if (++inRow == 2) { kbRow(kb, row); row = ""; inRow = 0; }
+      }
+      if (inRow) kbRow(kb, row);
+    } else t += "\nIR not set up. Scan the remote on the Split ACs tab of the web UI.";
+    if (u.kind && !splOffCheck(i).length()) {
+      t += splRun[i].offSet ? "\nOff timer: in " + tgDur((splRun[i].offAtMs - millis()) / 1000) : String("\nOff timer: not set");
+      kbRow(kb, tgB("Off in 30 min", c + "o:30") + "," + tgB("1 h", c + "o:60") + "," + tgB("2 h", c + "o:120") + "," + tgB("4 h", c + "o:240"));
+      if (splRun[i].offSet) kbRow(kb, tgB("Cancel off timer", c + "o:0"));
+    }
+    kbRow(kb, tgB("🔄 Refresh", "sp:" + String(i)) + "," + tgB("« Split ACs", "sp"));
   } else if (scr == "td" || scr == "wk") {
     t = scr == "td" ? tgReportToday() : tgReportWeek();
     kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
@@ -1225,7 +1500,7 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     else if (!linkOk) t += " · ⚠️ no link";
     t += "\nRoom " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
     kbRow(kb, tgB("📋 Status", "st"));
-    kbRow(kb, tgB("🌬 ByPass cond", "b"));
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
     kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
     kbRow(kb, tgB("❓ Help", "help"));
   }
@@ -1270,6 +1545,38 @@ String tgBypass(const String &d, const String &src) {   // d = "on", "off", "t+"
   return e.length() ? "Not saved: " + e : String("Saved");
 }
 
+// d = "on", "off", "m", "f", "t+", "t-", "w", "go", "x", "c:<n>", "o:<min>"
+String tgSplit(int k, int i, const String &d, const String &src) {
+  SplitUnit &u = spl[i];
+  if (tgPend[k].ac != i) tgPendInit(k, i);
+  TgPend &p = tgPend[k];
+  if (d.startsWith("o:")) {
+    uint32_t m = d.substring(2).toInt();
+    String e = m ? splOffCheck(i) : String("");
+    if (e.length()) return "Off timer: " + e;
+    splOffTimer(i, m * 60, src.c_str());
+    return m ? "Off in " + tgDur(m * 60) : String("Off timer cancelled");
+  }
+  if (d.startsWith("c:")) {
+    int c = d.substring(2).toInt();
+    if (u.kind != 2 || c < 0 || c >= u.nCmd) return "No such command";
+    return splSendCmd(i, c, src.c_str()) ? String("Sent \"") + u.cmd[c] + "\"" : String("Recorded command cannot be read");
+  }
+  if (u.kind != 1) return "";
+  if (d == "m") p.st.mode = (p.st.mode + 1) % 5;
+  else if (d == "f") p.st.fan = (p.st.fan + 1) % 6;
+  else if (d == "t+") p.st.temp = min(30, p.st.temp + 1);
+  else if (d == "t-") p.st.temp = max(16, p.st.temp - 1);
+  else if (d == "w") p.st.swing = !p.st.swing;
+  else if (d == "on" || d == "go" || d == "off") {
+    SplitSt s = d == "off" ? u.st : p.st;
+    s.on = d != "off";
+    if (!splSendState(i, s, src.c_str())) return protoName(u.proto) + " cannot build this command";
+    return s.on ? "Sent: " + splStateTxt(s) : String("Sent: off");
+  }
+  return "";
+}
+
 // ---- incoming
 void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const String &d) {
   String src = String("TG ") + tg.name[k], toast, scr = d;
@@ -1281,6 +1588,15 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
     scr = "st";
   } else if (d.startsWith("b:")) { toast = tgBypass(d.substring(2), src); scr = "b"; }
   else if (d.startsWith("bh:")) { toast = tgBypass(d.substring(3), src); scr = "bh"; }
+  else if (d.startsWith("sp:")) {
+    int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
+    if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = "This AC is not set up any more"; scr = "sp"; }
+    else {
+      scr = "sp:" + String(i);
+      if (c < 0) tgPendInit(k, i);   // opening the remote starts from the last sent state
+      else toast = tgSplit(k, i, d.substring(c + 1), src);
+    }
+  }
   tgAnswer(cbId, toast);
   tgShow(k, chat, msgId, scr, "");
 }
@@ -1308,6 +1624,7 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
     else tgShow(k, chat, 0, "st", tgSpeed(s, e < 0 ? s : e, src));
   }
   else if (cmd == "/bypass") tgShow(k, chat, 0, "b", "");
+  else if (cmd == "/split") tgShow(k, chat, 0, "sp", "");
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
   else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
   else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
@@ -1361,6 +1678,7 @@ void tgBegin() {
   tgHttp.setReuse(true);
   tgHttp.setConnectTimeout(3000);
   tgHttp.setTimeout(3000);
+  for (int i = 0; i < TG_CHATS; i++) tgPend[i].ac = -1;
 }
 
 void tgTick() {
@@ -2177,7 +2495,7 @@ void handleConfigGet() {
   j += "],\"ev\":{\"link\":"; j += tg.evLink; j += ",\"boot\":"; j += tg.evBoot; j += ",\"sens\":"; j += tg.evSens;
   j += ",\"sensMin\":"; j += tg.sensMin; j += ",\"wall\":"; j += tg.evWall; j += ",\"frost\":"; j += tg.evFrost;
   j += ",\"frostT\":"; j += tg.frostT; j += ",\"hot\":"; j += tg.evHot; j += ",\"hotT\":"; j += tg.hotT;
-  j += ",\"byp\":"; j += tg.evByp; j += ",\"rate\":"; j += tg.rate;
+  j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"rate\":"; j += tg.rate;
   j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
   j += "}},\"hp\":{\"ch\":"; j += hp.ch; j += ",\"vs\":"; jNum(j, hp.vs, 2); j += ",\"rl\":"; jNum(j, hp.rl, 0);
   j += ",\"r25\":"; jNum(j, hp.r25, 0); j += ",\"beta\":"; jNum(j, hp.beta, 0); j += ",\"ofs\":"; jNum(j, hp.ofs, 1);
@@ -2309,7 +2627,7 @@ void handleConfigSet() {
       n++;
     }
     t.evLink = flag("link"); t.evBoot = flag("boot"); t.evSens = flag("sens"); t.evWall = flag("wall");
-    t.evFrost = flag("frost"); t.evHot = flag("hot"); t.evByp = flag("byp");
+    t.evFrost = flag("frost"); t.evHot = flag("hot"); t.evByp = flag("byp"); t.evSpl = flag("spl");
     t.sensMin = num("sensMin", 1, 120, 10); t.rate = num("rate", 0, 240, 30);
     t.frostT = num("frostT", -20, 20, 5); t.hotT = num("hotT", 15, 40, 28);
     t.repOn = flag("rep"); t.repAt = num("at", 0, 1439, 1260);
@@ -2362,6 +2680,273 @@ void handleTgTest() {
   if (!tg.tok[0] || !tgChatCount()) { sendErr("set the token and at least one chat first"); return; }
   tgQueueAll("✅ Test message from the HRV controller (http://" + local_IP.toString() + "/)");
   addLog("Telegram: test message queued");
+  sendOk();
+}
+
+// ============================================================ web: split ACs (IR)
+// kind 1 ACs are controlled by state (on, mode, temp, fan, swing); kind 2 by recorded command index.
+int splArg() {   // id of an existing AC, or -1
+  if (!server.hasArg("id")) return -1;
+  int i = server.arg("id").toInt();
+  return i >= 0 && i < SPL_MAX && splUsed(i) ? i : -1;
+}
+
+// trimmed name without control characters; "" if empty or too long
+String nameArg(const char *k, String &err) {
+  String s = server.arg(k), o;
+  s.trim();
+  for (unsigned i = 0; i < s.length(); i++) if ((uint8_t)s[i] >= 32) o += s[i];
+  if (!o.length()) { err = "name is empty"; return ""; }
+  if (o.length() > SPL_STR - 1) { err = "name is too long"; return ""; }
+  return o;
+}
+
+void handleSplitGet() {
+  String j; j.reserve(3500);
+  j += "{\"max\":"; j += SPL_MAX; j += ",\"acRelay\":"; j += ac.on ? 1 : 0;
+  j += ",\"free\":[";
+  bool first = true;
+  for (int r = 1; r <= 8; r++) if (!relayTaken(r, -1)) { if (!first) j += ','; j += r; first = false; }
+  j += "],\"list\":[";
+  first = true;
+  for (int i = 0; i < SPL_MAX; i++) {
+    if (!splUsed(i)) continue;
+    const SplitUnit &u = spl[i]; const SplitRun &r = splRun[i];
+    if (!first) j += ',';
+    first = false;
+    j += "{\"id\":"; j += i;
+    j += ",\"name\":\""; j += jsonEsc(u.name);
+    j += "\",\"relay\":"; j += u.relay; j += ",\"kind\":"; j += u.kind;
+    j += ",\"proto\":\""; if (u.kind == 1) j += jsonEsc(protoName(u.proto));
+    j += "\",\"model\":\""; if (u.kind == 1) j += jsonEsc(modelName(u.proto, u.model));
+    j += "\",\"st\":{\"on\":"; j += u.st.on; j += ",\"mode\":"; j += u.st.mode; j += ",\"temp\":"; j += u.st.temp;
+    j += ",\"fan\":"; j += u.st.fan; j += ",\"swing\":"; j += u.st.swing;
+    j += "},\"ago\":"; j += r.tx ? (long)((millis() - r.txMs) / 1000) : -1L;
+    j += ",\"cmds\":[";
+    for (int c = 0; c < u.nCmd; c++) { if (c) j += ','; j += '"'; j += jsonEsc(u.cmd[c]); j += '"'; }
+    j += "],\"last\":\""; if (u.kind == 2 && r.last >= 0 && r.last < u.nCmd) j += jsonEsc(u.cmd[r.last]);
+    j += "\",\"offCmd\":"; j += u.offCmd;
+    long in = r.offSet ? max(0L, (long)(int32_t)(r.offAtMs - millis()) / 1000) : -1L;
+    j += ",\"offIn\":"; j += in;
+    j += ",\"offT\":"; j += in >= 0 && timeValid() ? (unsigned long)(nowT() + in) : 0UL;
+    j += '}';
+  }
+  j += "]}";
+  sendJson(j);
+}
+
+// add (id -1) or change an AC: name, relay, offCmd (kind 2)
+void handleSplitCfg() {
+  int id = server.arg("id").toInt();
+  String err, name = nameArg("name", err);
+  if (!name.length()) { sendErr(err); return; }
+  int relay = server.arg("relay").toInt();
+  if (relay < 1 || relay > 8) { sendErr("bad relay"); return; }
+  bool add = id < 0;
+  if (!add && (id >= SPL_MAX || !splUsed(id))) { sendErr("no such AC"); return; }
+  if (relayTaken(relay, add ? -1 : id)) {
+    sendErr("relay " + String(relay) + " is in use" + (relay == AC_RELAY + 1 && ac.on ? " by ByPass cond" : ""));
+    return;
+  }
+  if (add) {
+    for (id = 0; id < SPL_MAX && splUsed(id); id++) {}
+    if (id >= SPL_MAX) { sendErr("no free slot"); return; }
+    SplitUnit &u = spl[id];
+    memset(&u, 0, sizeof u);
+    u.magic = SPL_MAGIC; u.proto = -1; u.model = -1; u.offCmd = -1;
+    u.st = {0, 1, 24, 0, 0};
+    splRun[id] = {0, 0, 0, -1, false, false, false};
+    splDelFiles(id);   // leftovers of an AC deleted while the file system was not available
+  }
+  SplitUnit &u = spl[id];
+  strlcpy(u.name, name.c_str(), SPL_STR);
+  u.relay = relay;
+  if (server.hasArg("offCmd")) {
+    int c = server.arg("offCmd").toInt();
+    u.offCmd = u.kind == 2 && c >= 0 && c < u.nCmd ? c : -1;
+    if (u.offCmd < 0) splRun[id].offSet = false;
+  }
+  splSave(id);
+  addLog("Split AC %s: %s (relay %d)", add ? "added" : "saved", u.name, relay);
+  sendJson("{\"ok\":true,\"id\":" + String(id) + "}");
+}
+
+void handleSplitDel() {
+  int i = splArg();
+  if (i < 0) { sendErr("no such AC"); return; }
+  addLog("Split AC deleted: %s", spl[i].name);
+  splDelFiles(i);
+  memset(&spl[i], 0, sizeof(SplitUnit));
+  splRun[i] = {0, 0, 0, -1, false, false, false};
+  splSave(i);
+  sendOk();
+}
+
+void handleSplitSend() {
+  int i = splArg();
+  if (i < 0) { sendErr("no such AC"); return; }
+  SplitUnit &u = spl[i];
+  if (u.kind == 1) {
+    auto n = [](const char *k, int lo, int hi) { return constrain((int)server.arg(k).toInt(), lo, hi); };
+    SplitSt s = {(uint8_t)(n("on", 0, 1)), (uint8_t)n("mode", 0, 4), (uint8_t)n("temp", 16, 30), (uint8_t)n("fan", 0, 5), (uint8_t)n("swing", 0, 1)};
+    if (!splSendState(i, s, "Web")) { sendErr(protoName(u.proto) + " cannot build this command"); return; }
+  } else if (u.kind == 2) {
+    int c = server.hasArg("cmd") ? server.arg("cmd").toInt() : -1;
+    if (c < 0 || c >= u.nCmd) { sendErr("no such command"); return; }
+    if (!splSendCmd(i, c, "Web")) { sendErr("recorded command cannot be read"); return; }
+  } else { sendErr("IR not set up"); return; }
+  sendOk();
+}
+
+bool copyFile(const char *from, const char *to) {
+  File a = LittleFS.open(from, "r");
+  if (!a) return false;
+  File b = LittleFS.open(to, "w");
+  if (!b) { a.close(); return false; }
+  uint8_t buf[256]; size_t n; bool ok = true;
+  while ((n = a.read(buf, sizeof buf)) > 0) if (b.write(buf, n) != n) { ok = false; break; }
+  a.close(); b.close();
+  return ok;
+}
+
+void handleSplitCopy() {
+  int i = splArg(), f = server.arg("from").toInt();
+  if (i < 0 || f < 0 || f >= SPL_MAX || f == i || !splUsed(f) || !spl[f].kind) { sendErr("nothing to copy"); return; }
+  SplitUnit &u = spl[i], &s = spl[f];
+  if (s.kind == 2) {
+    if (!fsOk) { sendErr("file system not available"); return; }
+    splDelFiles(i);
+    char a[24], b[24];
+    for (int c = 0; c < s.nCmd; c++) {
+      cmdPath(a, f, c); cmdPath(b, i, c);
+      if (!copyFile(a, b)) { splDelFiles(i); u.kind = 0; u.nCmd = 0; u.offCmd = -1; splSave(i); sendErr("copying the recorded commands failed"); return; }
+    }
+  } else splDelFiles(i);
+  u.kind = s.kind; u.proto = s.proto; u.model = s.model;
+  u.nCmd = s.kind == 2 ? s.nCmd : 0; u.offCmd = s.kind == 2 ? s.offCmd : -1;
+  memcpy(u.cmd, s.cmd, sizeof u.cmd);
+  splRun[i].last = -1; splRun[i].offSet = false;
+  splSave(i);
+  addLog("Split AC %s: IR copied from %s", u.name, s.name);
+  sendOk();
+}
+
+void handleSplitCmdDel() {
+  int i = splArg(), c = server.arg("cmd").toInt();
+  if (i < 0 || spl[i].kind != 2 || c < 0 || c >= spl[i].nCmd) { sendErr("no such command"); return; }
+  SplitUnit &u = spl[i];
+  char a[24], b[24];
+  cmdPath(a, i, c);
+  if (fsOk) LittleFS.remove(a);
+  for (int k = c + 1; k < u.nCmd; k++) {   // keep the files numbered 0..n-1
+    cmdPath(a, i, k); cmdPath(b, i, k - 1);
+    if (fsOk) LittleFS.rename(a, b);
+    memcpy(u.cmd[k - 1], u.cmd[k], SPL_STR);
+  }
+  u.nCmd--;
+  memset(u.cmd[u.nCmd], 0, SPL_STR);
+  if (u.offCmd == c) { u.offCmd = -1; splRun[i].offSet = false; }
+  else if (u.offCmd > c) u.offCmd--;
+  if (splRun[i].last == c) splRun[i].last = -1;
+  else if (splRun[i].last > c) splRun[i].last--;
+  if (!u.nCmd) u.kind = 0;
+  splSave(i);
+  sendOk();
+}
+
+// min = minutes from now (0 cancels), or at = minutes since midnight (the next time it comes)
+void handleSplitOffTimer() {
+  int i = splArg();
+  if (i < 0) { sendErr("no such AC"); return; }
+  String e = splOffCheck(i);
+  if (e.length()) { sendErr(e); return; }
+  uint32_t sec;
+  if (server.hasArg("at")) {
+    int a = server.arg("at").toInt();
+    if (a < 0 || a >= 1440) { sendErr("bad time"); return; }
+    if (!timeValid()) { sendErr("controller time not synced"); return; }
+    uint32_t now = nowT();
+    struct tm tm; localTm(now, tm);
+    tm.tm_hour = a / 60; tm.tm_min = a % 60; tm.tm_sec = 0;
+    uint32_t t = mkLocal(tm);
+    if (t <= now) { localTm(now, tm); tm.tm_mday++; tm.tm_hour = a / 60; tm.tm_min = a % 60; tm.tm_sec = 0; t = mkLocal(tm); }
+    sec = t - now;
+  } else {
+    int m = server.arg("min").toInt();
+    if (m < 0 || m > 1440) { sendErr("bad time"); return; }
+    sec = m * 60UL;
+  }
+  splOffTimer(i, sec, "Web");
+  sendOk();
+}
+
+void handleScanGet() {
+  if (scanSt == 1 && millis() - scanMs >= SCAN_MS) scanTick();
+  String j; j.reserve(600);
+  j += "{\"st\":"; j += scanSt;
+  j += ",\"left\":"; j += scanSt == 1 ? (long)((SCAN_MS - (millis() - scanMs) + 999) / 1000) : 0L;
+  j += ",\"res\":";
+  if (scanSt == 2) {
+    j += "{\"known\":"; j += scanRes.known ? 1 : 0;
+    j += ",\"proto\":\""; j += jsonEsc(protoName(scanRes.proto));
+    j += "\",\"model\":\""; j += jsonEsc(modelName(scanRes.proto, scanRes.model));
+    j += "\",\"bits\":"; j += scanRes.bits;
+    j += ",\"len\":"; j += (unsigned)scanRes.raw.size();
+    j += ",\"desc\":\""; j += jsonEsc(scanRes.desc); j += "\"}";
+  } else j += "null";
+  j += '}';
+  sendJson(j);
+}
+
+// use the decoded protocol for an AC
+void handleIrUse() {
+  int i = splArg();
+  if (i < 0) { sendErr("no such AC"); return; }
+  if (scanSt != 2 || !scanRes.known) { sendErr("no decoded signal"); return; }
+  SplitUnit &u = spl[i];
+  splDelFiles(i);
+  u.kind = 1; u.proto = scanRes.proto; u.model = scanRes.model;
+  u.nCmd = 0; u.offCmd = -1; memset(u.cmd, 0, sizeof u.cmd);
+  splRun[i].last = -1; splRun[i].offSet = false;
+  splSave(i);
+  scanSt = 0;
+  addLog("Split AC %s: IR protocol %s %s", u.name, protoName(u.proto).c_str(), modelName(u.proto, u.model).c_str());
+  sendOk();
+}
+
+// save the scanned signal as a recorded command (an existing command with the same name is replaced)
+void handleIrLearn() {
+  int i = splArg();
+  if (i < 0) { sendErr("no such AC"); return; }
+  if (scanSt != 2 || scanRes.raw.empty()) { sendErr("no signal"); return; }
+  if (!fsOk) { sendErr("file system not available"); return; }
+  String err, name = nameArg("name", err);
+  if (!name.length()) { sendErr("command " + err); return; }
+  SplitUnit &u = spl[i];
+  int c = -1;
+  if (u.kind == 2) for (int k = 0; k < u.nCmd; k++) if (name == u.cmd[k]) c = k;
+  if (c < 0 && u.kind == 2 && u.nCmd >= SPL_MAX_CMD) { sendErr("up to " + String(SPL_MAX_CMD) + " commands"); return; }
+  if (u.kind != 2) {   // switch to recorded commands
+    splDelFiles(i);
+    u.kind = 2; u.proto = -1; u.model = -1; u.nCmd = 0; u.offCmd = -1; memset(u.cmd, 0, sizeof u.cmd);
+    splRun[i].last = -1; splRun[i].offSet = false;
+  }
+  bool isNew = c < 0;
+  if (isNew) c = u.nCmd;
+  char p[24]; cmdPath(p, i, c);
+  File f = LittleFS.open(p, "w");
+  size_t bytes = scanRes.raw.size() * 2;
+  bool ok = f && f.write((const uint8_t *)scanRes.raw.data(), bytes) == bytes;
+  if (f) f.close();
+  if (!ok) { LittleFS.remove(p); splSave(i); sendErr("writing the command failed"); return; }
+  if (isNew) {
+    strlcpy(u.cmd[c], name.c_str(), SPL_STR);
+    u.nCmd++;
+    if (u.offCmd < 0 && name.equalsIgnoreCase("off")) u.offCmd = c;   // a command named "Off" becomes the off command
+  }
+  splSave(i);
+  scanSt = 0;
+  addLog("Split AC %s: command \"%s\" recorded (%u pulses)", u.name, name.c_str(), (unsigned)scanRes.raw.size());
   sendOk();
 }
 
@@ -2609,7 +3194,9 @@ void handleRelays() {
             "<h2>HKL-EA8 Relay Control</h2>");
   for (int ch = 0; ch < 8; ch++) {
     page += "<p>Relay " + String(ch + 1) + " — <b>" + (relayState[ch] ? "ON" : "OFF") + "</b> &nbsp; ";
+    int s = splOfRelay(ch);
     if (ch == AC_RELAY && ac.on) page += "<i>controlled by ByPass cond (Automation tab)</i></p>";
+    else if (s >= 0) page += "<i>IR for split AC " + String(spl[s].name) + " (Split ACs tab)</i></p>";
     else page += "<a href='/relay?ch=" + String(ch) + "&state=1'>ON</a> &nbsp; "
                  "<a href='/relay?ch=" + String(ch) + "&state=0'>OFF</a></p>";
   }
@@ -2624,33 +3211,20 @@ void handleRelay() {
     return;
   }
   if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by ByPass cond. Disable ByPass cond in Automation first."); return; }
+  if (splOfRelay(ch) >= 0) { server.send(409, "text/plain", "This relay carries the IR signal of a split AC. Change it on the Split ACs tab."); return; }
   setRelay(ch, state == 1);
   server.sendHeader("Location", "/relays");
   server.send(303, "text/plain", "Relay updated");
 }
 
 // ============================================================ setup / loop
-// Split ACs were removed on this branch: free the flash they used (recorded IR commands in /ir, keys spl0..spl7)
-void splCleanup() {
-  if (LittleFS.exists("/ir")) {
-    std::vector<String> names;
-    File root = LittleFS.open("/ir");
-    if (root && root.isDirectory())
-      for (File f = root.openNextFile(); f; f = root.openNextFile()) names.push_back(f.name());
-    root.close();
-    for (auto &nm : names) LittleFS.remove("/ir/" + nm);
-    LittleFS.rmdir("/ir");
-    addLog("Split ACs removed: deleted %u recorded IR command files", (unsigned)names.size());
-  }
-  for (int i = 0; i < 8; i++) { String k = "spl" + String(i); if (prefs.isKey(k.c_str())) prefs.remove(k.c_str()); }
-}
-
 void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\nHKL-EA8 HRV controller");
 
   loadConfig();
+  splLoad();
   if (RS485_DE >= 0) { pinMode(RS485_DE, OUTPUT); digitalWrite(RS485_DE, LOW); }
   uartApply();
 
@@ -2661,12 +3235,14 @@ void setup() {
 
   fsOk = LittleFS.begin(true);
   if (fsOk) {
-    const char *dirs[] = {"/m", "/h", "/d", "/hpm", "/hph", "/hpe"};
+    const char *dirs[] = {"/m", "/h", "/d", "/ir", "/hpm", "/hph", "/hpe"};
     for (const char *d : dirs) if (!LittleFS.exists(d)) LittleFS.mkdir(d);
-    splCleanup();
   } else {
     Serial.println("WARNING: LittleFS not available, history disabled.");
   }
+
+  irsend.begin();
+  irrecv.setUnknownThreshold(12);   // shorter unknown bursts are noise
 
   if (!ETH.begin(ETH_TYPE, ETH_ADDR, ETH_MDC_PIN, ETH_MDIO_PIN, ETH_POWER_PIN, ETH_CLK_MODE))
     Serial.println("ETH.begin() reported failure.");
@@ -2690,6 +3266,18 @@ void setup() {
   server.on("/api/csv", HTTP_GET, handleCsv);
   server.on("/api/storage", HTTP_GET, handleStorage);
   server.on("/api/history/clear", HTTP_POST, handleClear);
+  server.on("/api/split", HTTP_GET, handleSplitGet);
+  server.on("/api/split/cfg", HTTP_POST, handleSplitCfg);
+  server.on("/api/split/del", HTTP_POST, handleSplitDel);
+  server.on("/api/split/send", HTTP_POST, handleSplitSend);
+  server.on("/api/split/copy", HTTP_POST, handleSplitCopy);
+  server.on("/api/split/cmddel", HTTP_POST, handleSplitCmdDel);
+  server.on("/api/split/offtimer", HTTP_POST, handleSplitOffTimer);
+  server.on("/api/ir/scan", HTTP_GET, handleScanGet);
+  server.on("/api/ir/scan", HTTP_POST, [] { scanStart(); sendOk(); });
+  server.on("/api/ir/stop", HTTP_POST, [] { scanStop(); sendOk(); });
+  server.on("/api/ir/use", HTTP_POST, handleIrUse);
+  server.on("/api/ir/learn", HTTP_POST, handleIrLearn);
   server.on("/api/tg", HTTP_GET, handleTgGet);
   server.on("/api/tg/test", HTTP_POST, handleTgTest);
   server.on("/api/hp", HTTP_GET, handleHp);
@@ -2709,6 +3297,8 @@ void loop() {
   }
   restoreTick();
   minuteTick();
+  scanTick();
+  splTick();
   hpTick();
   tgTick();
   saveDesiredIfDirty();
