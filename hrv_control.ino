@@ -41,7 +41,7 @@
 #include <IRutils.h>
 #include <NetworkClientSecure.h>
 #include <HTTPClient.h>
-#include "page.h"
+#include "page_gz.h"   // page.h gzip-compressed by tools/gzip_page.py (saves ~70 KB of flash)
 
 // ============================================================ hardware
 #define ETH_ADDR       0
@@ -3180,7 +3180,8 @@ void handleHpHist() {
 // ============================================================ web: pages
 void handleRoot() {
   server.sendHeader("Cache-Control", "no-cache");
-  server.send_P(200, "text/html", PAGE_HTML);
+  server.sendHeader("Content-Encoding", "gzip");   // every browser unpacks it
+  server.send_P(200, "text/html", (PGM_P)PAGE_GZ, PAGE_GZ_LEN);
 }
 
 void handleRelays() {
