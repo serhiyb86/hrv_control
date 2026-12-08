@@ -50,9 +50,9 @@ The planned Telegram bot follows the same rule: the ESP32 only makes outgoing co
 
 # Plans to develop the app
 
-1. by pass as ByPass cond.
+1. by pass as ByPass cond — done (ByPass cond mode, issue #2)
 2. control air conditioners over IR — done (Split ACs tab, up to 8, one per relay)
 3. vent for basement
 4. connect to Telegram bot
-5. fix timer to be able to schedule on in one day and off in next day
+5. fix timer to be able to schedule on in one day and off in next day — done (off earlier than on runs past midnight)
 
