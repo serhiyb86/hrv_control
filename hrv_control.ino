@@ -170,6 +170,15 @@ typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migrat
 // 3 setMyCommands (text = JSON body). kb = inline keyboard rows (JSON array), empty for none.
 struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; };
 struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a chat (kind 1), sent with [Send]
+// Notification extras, own NVS key "tn" so the "tg" blob stays as it is. al / rp: bit i = chat slot i gets
+// the alerts / the daily summary. No "tn" key yet (older firmware): every chat gets both.
+const uint32_t TN_MAGIC = 0x544E3031;   // "TN01"
+struct TnCfg { uint32_t magic; uint16_t al, rp; uint8_t evFilt, evHealth; uint16_t filtH; };
+// Filter hours: minutes the unit ran since the last filter change, NVS key "filt"
+const uint32_t FILT_MAGIC = 0x46494C31;   // "FIL1"
+struct FiltCnt { uint32_t magic; uint32_t runMin, resetT; };   // resetT = time of the last reset, 0 = unknown
+// Alert keys: rate limit and "was sent" state for each (a recovery line only follows a sent alert)
+enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_N };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -264,6 +273,13 @@ int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that
 bool tgCmdsDue = true;                       // register the command list (Menu button) after boot / token change
 uint32_t tgActiveMs = 0;                     // last update received: poll every second for a minute after it
 TgPend tgPend[TG_CHATS];
+
+TnCfg tn;
+FiltCnt filt;
+uint32_t tnLastMs[TN_N]; bool tnOpen[TN_N];  // last alert sent per key; alert sent and not yet cleared
+String tnBuf; uint32_t tnBufMs = 0;          // lines of the alert message being collected (sent after 3 s of quiet)
+bool tnBootDue = true;                       // "controller restarted" not queued yet
+uint32_t tnSensBadMs = 0, tnLinkLostMs = 0, tnFiltMs = 0, tnMinMs = 0;
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -389,6 +405,10 @@ void loadConfig() {
   if (tgLen == sizeof tg) prefs.getBytes("tg", &tg, sizeof tg);
   else if (tgLen == sizeof(TgCfg1)) tgMigrate1();
   if (tg.magic != TG_MAGIC) tgDefaults();
+  if (prefs.getBytesLength("tn") == sizeof tn) prefs.getBytes("tn", &tn, sizeof tn);
+  if (tn.magic != TN_MAGIC) tn = {TN_MAGIC, 0x3FF, 0x3FF, 1, 1, 2000};
+  if (prefs.getBytesLength("filt") == sizeof filt) prefs.getBytes("filt", &filt, sizeof filt);
+  if (filt.magic != FILT_MAGIC) filt = {FILT_MAGIC, 0, 0};
 }
 
 // "TG01" (3 chats) -> "TG02" (10 chats): same fields, longer chat lists
@@ -418,6 +438,8 @@ void tgDefaults() {
 void saveConfig() { prefs.putBytes("cfg", &cfg, sizeof cfg); }
 void saveAc() { prefs.putBytes("ac", &ac, sizeof ac); }
 void saveTg() { prefs.putBytes("tg", &tg, sizeof tg); }
+void saveTn() { prefs.putBytes("tn", &tn, sizeof tn); }
+void saveFilt() { prefs.putBytes("filt", &filt, sizeof filt); }
 
 void saveDesiredIfDirty() {
   if (desDirty && millis() - desDirtyMs > 30000) {
@@ -590,6 +612,7 @@ void adoptState() {
   manualMs = millis();
   if (powerChanged) acManOff = !on;   // switched off on the wall controller: ByPass cond waits like after a manual OFF
   addLog("Changed on the unit: %s S%d / E%d", on ? "ON" : "OFF", s, e);
+  if (tg.evWall) tnAlert(TN_WALL, String("🎛 Changed on the wall controller: ") + (on ? "ON · supply " + tgLvl(s) + " · exhaust " + tgLvl(e) : String("OFF")));
 }
 
 void restoreTick() {
@@ -603,11 +626,13 @@ void restoreTick() {
       if (!on) setPower(true, "Auto-restart");
       setSpeeds(des.sup, des.exh, "Auto-restart");
       lastRestore = nowT();
+      if (tg.evLink) tnLine("🔁 Auto-restart: unit set back to ON · supply " + String(des.sup) + " · exhaust " + String(des.exh));
     }
   } else if (on) {
     addLog("Auto-restart: restoring OFF");
     setPower(false, "Auto-restart");
     lastRestore = nowT();
+    if (tg.evLink) tnLine("🔁 Auto-restart: unit set back to OFF");
   }
 }
 
@@ -733,6 +758,7 @@ void acStop(uint8_t st, const String &why, const char *src) {
   acSt = st; acWhy = why;
   if (!relayState[AC_RELAY]) return;
   acRelay(false, src);
+  tnClear(TN_BYP, "🌬 ByPass cond OFF: " + why);
   bool off = cfg.timerOn && timeValid() ? !timerWants() : acTurnedOn;   // timer says OFF, or undo our own switch-on
   if (linkOk && off && unitOn()) setPower(false, "ByPass cond done");
   acTurnedOn = false;
@@ -780,6 +806,7 @@ void acTick() {
       acTurnedOn = true;
     }
     acRelay(true, "ByPass cond");
+    if (tg.evByp) tnAlert(TN_BYP, String("🌬 ByPass cond ON: ") + why);
   } else if (!need && cooling) {
     acStop(1, why, "ByPass cond");
   }
@@ -932,8 +959,10 @@ void splTick() {
     SplitRun &r = splRun[i];
     if (r.offSet && (int32_t)(millis() - r.offAtMs) >= 0) {
       r.offSet = false;
-      if (spl[i].kind == 1 && spl[i].st.on) { SplitSt s = spl[i].st; s.on = 0; splSendState(i, s, "Off timer"); }
-      else if (spl[i].kind == 2 && spl[i].offCmd >= 0) splSendCmd(i, spl[i].offCmd, "Off timer");
+      bool sent = false;
+      if (spl[i].kind == 1 && spl[i].st.on) { SplitSt s = spl[i].st; s.on = 0; sent = splSendState(i, s, "Off timer"); }
+      else if (spl[i].kind == 2 && spl[i].offCmd >= 0) sent = splSendCmd(i, spl[i].offCmd, "Off timer");
+      if (sent && tg.evSpl) tnLine(String("❄️ ") + spl[i].name + ": switched off by the off timer");
     }
     if (r.dirty && millis() - r.dirtyMs > 10000) splSave(i);
   }
@@ -1319,6 +1348,7 @@ String tgStatusTxt() {
     }
   } else t += "\n⏱ Timer off";
   t += "\n🌬 ByPass cond: " + tgAcState();
+  if (tn.evFilt) t += "\n🧽 Filter: " + filtTxt();
   for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
 }
@@ -1540,6 +1570,12 @@ String tgSplit(int k, int i, const String &d, const String &src) {
 // ---- incoming
 void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const String &d) {
   String src = String("TG ") + tg.name[k], toast, scr = d;
+  if (d == "fr") {   // [Filter replaced] under the reminder
+    filtReset(src.c_str());
+    tgAnswer(cbId, "Filter hours reset");
+    tgScreenOut(chat, msgId, String("✅ Filter replaced, counting from zero (") + tg.name[k] + ")", "");
+    return;
+  }
   if (d == "on" || d == "off") { toast = tgPower(d == "on", src); scr = "st"; }
   else if (d.length() == 2 && (d[0] == 's' || d[0] == 'e') && (d[1] == '+' || d[1] == '-')) {
     int s = supLvl() >= 0 ? supLvl() : des.sup, e = exhLvl() >= 0 ? exhLvl() : des.exh, st = d[1] == '+' ? 1 : -1;
@@ -1653,6 +1689,135 @@ void tgTick() {
   // poll every second for a minute after the last message or button press, so buttons answer quickly
   uint32_t every = tgActiveMs && now - tgActiveMs < 60000 ? 1000 : tg.poll * 1000UL;
   if (now - tgPollMs >= every) { tgPollMs = now; tgGetUpdates(); }
+}
+
+// ============================================================ notifications (Telegram)
+// Events add lines with tnAlert / tnClear / tnLine; lines that come within 3 s of each other go out as one message,
+// only to the chats with Alerts on (tn.al). Nothing is collected while the bot is off.
+bool tnReady() { return tg.on && tg.tok[0] && (tn.al & 0x3FF); }
+
+void tgQueueAlerts(const String &text, const String &kb) {
+  for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i] && (tn.al & (1 << i))) tgScreenOut(tg.chat[i], 0, text, kb);
+}
+
+void tnLine(const String &line) {
+  if (!tnReady()) return;
+  String l = line;
+  if (timeValid()) { struct tm tm; localTm(nowT(), tm); l += " · " + tgHm(tm.tm_hour * 60 + tm.tm_min); }
+  if (tnBuf.length()) tnBuf += '\n';
+  tnBuf += l;
+  tnBufMs = millis();
+  addLog("Notify: %s", utf8Cut(line, 80).c_str());
+}
+
+// An alert: at most once per tg.rate minutes for the same key (0 = no limit). Returns false when held back.
+bool tnAlert(int key, const String &line) {
+  uint32_t now = millis();
+  if (!tnReady()) return false;
+  if (tg.rate && tnLastMs[key] && now - tnLastMs[key] < tg.rate * 60000UL) return false;
+  tnLastMs[key] = now; tnOpen[key] = true;
+  tnLine(line);
+  return true;
+}
+
+// The matching "back to normal" line, only after the alert itself went out
+void tnClear(int key, const String &line) {
+  if (!tnOpen[key]) return;
+  tnOpen[key] = false;
+  tnLine(line);
+}
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_EXT: return "reset pin";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "crash (panic)";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout (supply voltage dropped)";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    default: return "unknown";
+  }
+}
+
+String filtTxt() { return String(filt.runMin / 60) + " h of " + String(tn.filtH) + " h"; }
+
+void filtReset(const char *src) {
+  filt.runMin = 0; filt.resetT = timeValid() ? nowT() : 0;
+  saveFilt();
+  tnFiltMs = 0;
+  addLog("%s: filter hours reset", src);
+}
+
+// After every poll: sensors and temperature thresholds
+void tnPoll() {
+  if (!linkOk) return;
+  uint32_t now = millis();
+  // sensor error: R12..R15 missing or out of range, or an error bit in R20
+  String bad;
+  const int R[] = {R_RA, R_OA, R_SA, R_FR};
+  const char *const N[] = {"room RA", "exhaust OA", "supply SA", "outdoor FR"};
+  for (int i = 0; i < 4; i++) {
+    float v = tempOf(R[i]);
+    if (isnan(v) || v <= -40 || v > 100) { if (bad.length()) bad += ", "; bad += N[i]; }
+  }
+  if (regOk[R_ERR] && regs[R_ERR]) {
+    uint16_t e = regs[R_ERR];
+    if (bad.length()) bad += ", ";
+    bad += "unit reports";
+    if (e & ERR_OUT) bad += " outdoor sensor";
+    if (e & ERR_DEF) bad += " defrost sensor";
+    if (e & ERR_ROOM) bad += " room sensor";
+    if (e & ERR_EEPROM) bad += " EEPROM";
+    bad += " (R20 = " + String(e) + ")";
+  }
+  if (bad.length()) {
+    if (!tnSensBadMs) tnSensBadMs = now;
+    if (tg.evSens && !tnOpen[TN_SENS] && now - tnSensBadMs >= tg.sensMin * 60000UL)
+      tnAlert(TN_SENS, "⚠️ Sensor error for " + tgDur((now - tnSensBadMs) / 1000) + ": " + bad);
+  } else {
+    tnSensBadMs = 0;
+    tnClear(TN_SENS, "✅ Temperature sensors OK again");
+  }
+  // thresholds, while the unit runs (with no airflow the sensors show the air standing in the unit); 1 °C hysteresis
+  if (!unitOn()) return;
+  float sa = tempOf(R_SA), ra = tempOf(R_RA);
+  if (!isnan(sa) && sa > -40) {
+    if (sa < tg.frostT) { if (tg.evFrost && !tnOpen[TN_FROST]) tnAlert(TN_FROST, "🥶 Frost risk: supply air " + tgTemp(R_SA) + " (below " + String(tg.frostT) + " °C)"); }
+    else if (sa >= tg.frostT + 1) tnClear(TN_FROST, "✅ Supply air back to " + tgTemp(R_SA));
+  }
+  if (!isnan(ra) && ra > -40) {
+    if (ra > tg.hotT) { if (tg.evHot && !tnOpen[TN_HOT]) tnAlert(TN_HOT, "🔥 Hot room: return air " + tgTemp(R_RA) + " (above " + String(tg.hotT) + " °C)"); }
+    else if (ra <= tg.hotT - 1) tnClear(TN_HOT, "✅ Room back to " + tgTemp(R_RA));
+  }
+}
+
+void tnTick() {
+  uint32_t now = millis();
+  if (tnBootDue && tnReady() && (timeValid() || now > 90000)) {   // wait for NTP so the line has the right time
+    tnBootDue = false;
+    if (tg.evBoot) tnLine(String("🔄 Controller restarted: ") + resetReason() + " · firmware " + __DATE__ + " " + __TIME__);
+  }
+  if (now - tnMinMs >= 60000) {   // once a minute: filter hours, health
+    tnMinMs = now;
+    if (unitOn()) { filt.runMin++; if (filt.runMin % 30 == 0) saveFilt(); }
+    if (tn.evFilt && tnReady() && filt.runMin >= tn.filtH * 60UL && (!tnFiltMs || now - tnFiltMs >= 86400000UL)) {
+      tnFiltMs = now;
+      String kb; kbRow(kb, tgB("✅ Filter replaced", "fr"));
+      tgQueueAlerts("🧽 Time to change the filter: the unit ran " + filtTxt() + ".\nPress the button after changing it.", kb);
+      addLog("Notify: filter reminder (%s)", filtTxt().c_str());
+    }
+    uint32_t heap = ESP.getFreeHeap();
+    int fsPct = fsOk && LittleFS.totalBytes() ? (int)(LittleFS.usedBytes() * 100ULL / LittleFS.totalBytes()) : 0;
+    if (heap < 30000 || fsPct > 90) {
+      if (tn.evHealth && !tnOpen[TN_HEALTH])
+        tnAlert(TN_HEALTH, "⚠️ Controller health: free memory " + String(heap / 1024) + " KB, storage " + String(fsPct) + " % full");
+    } else if (heap > 40000 && fsPct < 85) tnClear(TN_HEALTH, "✅ Controller health OK: free memory " + String(heap / 1024) + " KB, storage " + String(fsPct) + " % full");
+  }
+  if (tnBuf.length() && now - tnBufMs >= 3000) {
+    tgQueueAlerts(utf8Cut(tnBuf, 4000), "");
+    tnBuf = "";
+  }
 }
 
 // ============================================================ history storage
@@ -1956,7 +2121,10 @@ void minuteTick() {
 void onPoll(bool ok) {
   if (ok) {
     failStreak = 0; lastOkMs = millis();
-    if (!linkOk) { linkOk = true; addLog("Link up: addr %u, %lu %s", cfg.addr, (unsigned long)cfg.baud, FMT_NAME[cfg.fmt]); }
+    if (!linkOk) {
+      linkOk = true; addLog("Link up: addr %u, %lu %s", cfg.addr, (unsigned long)cfg.baud, FMT_NAME[cfg.fmt]);
+      tnClear(TN_LINK, "✅ Link to the unit restored (lost for " + tgDur((millis() - tnLinkLostMs) / 1000) + ")");
+    }
     if (hadFailure) { hadFailure = false; restorePending = true; restoreAtMs = millis() + cfg.restoreDelay * 1000UL; }
     energySample();
     adoptState();
@@ -1964,7 +2132,11 @@ void onPoll(bool ok) {
   } else {
     failStreak++;
     hadFailure = true;
-    if (linkOk && failStreak >= 3) { linkOk = false; addLog("Link lost: %s", mbLastErr.c_str()); }
+    if (linkOk && failStreak >= 3) {
+      linkOk = false; addLog("Link lost: %s", mbLastErr.c_str());
+      tnLinkLostMs = millis();
+      if (tg.evLink) tnAlert(TN_LINK, "⚠️ No link to the unit (" + mbLastErr + ")");
+    }
     if (failStreak >= 3) { for (int i = 0; i < NREG; i++) regOk[i] = false; lastSlowMs = 0; }
   }
 }
@@ -2219,12 +2391,14 @@ void handleConfigGet() {
     if (!tg.chat[i]) continue;
     if (!first) j += ',';
     first = false;
-    j += "[\""; j += i64s(tg.chat[i]); j += "\",\""; j += jsonEsc(tg.name[i]); j += "\"]";
+    j += "[\""; j += i64s(tg.chat[i]); j += "\",\""; j += jsonEsc(tg.name[i]); j += "\",";
+    j += (tn.al >> i) & 1; j += ','; j += (tn.rp >> i) & 1; j += ']';
   }
   j += "],\"ev\":{\"link\":"; j += tg.evLink; j += ",\"boot\":"; j += tg.evBoot; j += ",\"sens\":"; j += tg.evSens;
   j += ",\"sensMin\":"; j += tg.sensMin; j += ",\"wall\":"; j += tg.evWall; j += ",\"frost\":"; j += tg.evFrost;
   j += ",\"frostT\":"; j += tg.frostT; j += ",\"hot\":"; j += tg.evHot; j += ",\"hotT\":"; j += tg.hotT;
-  j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"rate\":"; j += tg.rate;
+  j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"filt\":"; j += tn.evFilt;
+  j += ",\"filtH\":"; j += tn.filtH; j += ",\"health\":"; j += tn.evHealth; j += ",\"rate\":"; j += tg.rate;
   j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
   j += "}}}";
   sendJson(j);
@@ -2337,6 +2511,7 @@ void handleConfigSet() {
     t.on = flag("on");
     t.poll = num("poll", 2, 60, 5);
     memset(t.chat, 0, sizeof t.chat); memset(t.name, 0, sizeof t.name);
+    TnCfg n2 = tn; n2.al = n2.rp = 0;
     for (int i = 0, n = 0; i < TG_CHATS; i++) {
       String id = server.arg("id" + String(i)), raw = server.arg("nm" + String(i)), nm;
       id.trim(); raw.trim();
@@ -2350,6 +2525,8 @@ void handleConfigSet() {
       for (int k = 0; k < n; k++) if (t.chat[k] == v) { sendErr("chat " + id + " is listed twice"); return; }
       t.chat[n] = v;
       strlcpy(t.name[n], nm.length() ? nm.c_str() : id.c_str(), TG_NAME);
+      if (flag(("al" + String(i)).c_str())) n2.al |= 1 << n;
+      if (flag(("rp" + String(i)).c_str())) n2.rp |= 1 << n;
       n++;
     }
     t.evLink = flag("link"); t.evBoot = flag("boot"); t.evSens = flag("sens"); t.evWall = flag("wall");
@@ -2357,9 +2534,12 @@ void handleConfigSet() {
     t.sensMin = num("sensMin", 1, 120, 10); t.rate = num("rate", 0, 240, 30);
     t.frostT = num("frostT", -20, 20, 5); t.hotT = num("hotT", 15, 40, 28);
     t.repOn = flag("rep"); t.repAt = num("at", 0, 1439, 1260);
+    n2.evFilt = flag("filt"); n2.evHealth = flag("health"); n2.filtH = num("filtH", 100, 9000, 2000);
     bool newTok = strcmp(t.tok, tg.tok) != 0;
     tg = t;
     saveTg();
+    tn = n2;
+    saveTn();
     if (newTok) { tgTls.stop(); tgFresh = true; tgOffset = 0; tgQLen = 0; tgErr = ""; tgErrMs = 0; tgOkMs = 0; tgCmdsDue = true; }
     if (tgRejId && tgChatIdx(tgRejId) >= 0) tgRejId = 0;
     tgBackoff = 0; tgNextMs = millis(); tgPollMs = 0;
@@ -2379,7 +2559,9 @@ void handleTgGet() {
   j += "{\"st\":"; j += tgSt; j += ",\"ok\":"; j += ago(tgOkMs);
   j += ",\"err\":\""; j += jsonEsc(tgErr); j += "\",\"errAgo\":"; j += tgErr.length() ? ago(tgErrMs) : String(-1);
   j += ",\"upd\":"; j += ago(tgUpdMs); j += ",\"sent\":"; j += tgSent; j += ",\"q\":"; j += tgQLen;
-  j += ",\"heap\":"; j += ESP.getFreeHeap(); j += ",\"rej\":";
+  j += ",\"heap\":"; j += ESP.getFreeHeap();
+  j += ",\"filt\":{\"h\":"; j += String(filt.runMin / 60.0f, 1); j += ",\"at\":"; j += filt.resetT; j += '}';
+  j += ",\"rej\":";
   if (tgRejId) { j += "{\"id\":\""; j += i64s(tgRejId); j += "\",\"name\":\""; j += jsonEsc(tgRejName); j += "\",\"ago\":"; j += ago(tgRejMs); j += '}'; }
   else j += "null";
   j += '}';
@@ -2904,6 +3086,7 @@ void setup() {
   server.on("/api/ir/learn", HTTP_POST, handleIrLearn);
   server.on("/api/tg", HTTP_GET, handleTgGet);
   server.on("/api/tg/test", HTTP_POST, handleTgTest);
+  server.on("/api/filter/reset", HTTP_POST, [] { filtReset("Web"); sendOk(); });
   server.begin();
   tgBegin();
 
@@ -2916,11 +3099,13 @@ void loop() {
     pollNow = false;
     pollUnit();
     acTick();
+    tnPoll();
   }
   restoreTick();
   minuteTick();
   scanTick();
   splTick();
   tgTick();
+  tnTick();
   saveDesiredIfDirty();
 }

@@ -408,7 +408,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
     <div class="card">
       <h3>Allowed chats</h3>
-      <div class="mut" style="margin-bottom:6px">Up to 10. Each person sends any message to the bot once; it shows up below as rejected; press Add, then Save.</div>
+      <div class="mut" style="margin-bottom:6px">Up to 10. Each person sends any message to the bot once; it shows up below as rejected; press Add, then Save. <b>Alerts</b> and <b>Report</b> choose who gets the notifications and the daily summary; every listed chat can use the commands.</div>
       <table id="tgChats"></table>
       <div class="note warn" id="tgRej" style="display:none"></div>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
@@ -425,6 +425,9 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><label><input type="checkbox" id="tgEvHot"> Hot room: return air (RA) above</label></td><td style="white-space:nowrap"><input type="number" id="tgHotT" step="1" min="15" max="40"> °C</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvByp"> ByPass cond on / off</label></td><td class="mut">with the reason</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvSpl"> Split AC switched off by its off timer</label></td><td></td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvFilt"> Filter reminder after</label></td><td style="white-space:nowrap"><input type="number" id="tgFiltH" min="100" max="9000" step="100"> h of running</td></tr>
+        <tr><td colspan="2" class="mut" style="padding-left:24px"><span id="tgFiltUsed">—</span> <button class="btn" onclick="tgFiltReset()">Filter replaced</button></td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHealth"> Controller health</label></td><td class="mut">free memory below 30 KB, storage over 90 % full</td></tr>
         <tr><td>Same event at most once per</td><td style="white-space:nowrap"><input type="number" id="tgRate" min="0" max="240"> min</td></tr>
       </table>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
@@ -1124,22 +1127,24 @@ function fillTg(t){if(!t)return;
   TGCH=t.chats.map(c=>c.slice());renderTgChats();
   const e=t.ev,ck=(id,v)=>$(id).checked=!!v;
   ck('tgEvLink',e.link);ck('tgEvBoot',e.boot);ck('tgEvSens',e.sens);ck('tgEvWall',e.wall);ck('tgEvFrost',e.frost);ck('tgEvHot',e.hot);
-  ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
+  ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);ck('tgEvFilt',e.filt);ck('tgEvHealth',e.health);$('tgFiltH').value=e.filtH;$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
   ck('tgRepOn',t.rep.on);$('tgRepAt').value=hm(t.rep.at)}
 // Rows: the listed chats plus one empty row for typing an ID by hand (while there is room)
 function readTgChats(){const r=[];for(let i=0;$('tgId'+i);i++){const id=$('tgId'+i).value.trim(),nm=$('tgNm'+i).value.trim();
-  if(i<TGCH.length||id||nm)r.push([id,nm])}TGCH=r}
-function renderTgChats(){const rows=TGCH.length<TGMAX?TGCH.concat([['','']]):TGCH;
-  let h=`<tr><th>Chat ID</th><th>Name</th><th class="mut" style="font-weight:normal">${TGCH.length} / ${TGMAX}</th></tr>`;
+  if(i<TGCH.length||id||nm)r.push([id,nm,+$('tgAl'+i).checked,+$('tgRp'+i).checked])}TGCH=r}
+function renderTgChats(){const rows=TGCH.length<TGMAX?TGCH.concat([['','',1,1]]):TGCH;
+  let h=`<tr><th>Chat ID</th><th>Name</th><th>Alerts</th><th>Report</th><th class="mut" style="font-weight:normal">${TGCH.length} / ${TGMAX}</th></tr>`;
   rows.forEach((c,i)=>h+=`<tr><td><input type="text" id="tgId${i}" value="${esc(c[0])}" style="width:100px" inputmode="numeric"${i<TGCH.length?'':' placeholder="add by ID"'}></td>`+
     `<td><input type="text" id="tgNm${i}" value="${esc(c[1])}" style="width:80px" maxlength="23"></td>`+
+    `<td style="text-align:center"><input type="checkbox" id="tgAl${i}"${c[2]?' checked':''}></td>`+
+    `<td style="text-align:center"><input type="checkbox" id="tgRp${i}"${c[3]?' checked':''}></td>`+
     `<td>${i<TGCH.length?`<button class="btn" title="Remove" onclick="tgClear(${i})">×</button>`:''}</td></tr>`);
   $('tgChats').innerHTML=h}
 function tgClear(i){readTgChats();TGCH.splice(i,1);renderTgChats()}
 function tgAdd(){if(!TGREJ)return;const id=TGREJ.id,name=TGREJ.name;readTgChats();TGCH=TGCH.filter(c=>c[0]||c[1]);
   if(TGCH.some(c=>c[0]==id)){toast('Already in the list');return}
   if(TGCH.length>=TGMAX){toast(`All ${TGMAX} places are used — remove one first`);return}
-  TGCH.push([id,name]);renderTgChats();toast('Added — press Save')}
+  TGCH.push([id,name,1,1]);renderTgChats();toast('Added — press Save')}
 async function loadTg(){const s=await get('/api/tg');if(!s||s.st==null)return;
   const f=$('tgFlag'),ago=a=>a<0?'never':a<=1?'just now':dur(a)+' ago';
   f.className='flag'+(s.st==2?' on':s.st==3?' err':s.st==1?' warn':'');
@@ -1150,6 +1155,7 @@ async function loadTg(){const s=await get('/api/tg');if(!s||s.st==null)return;
   $('tgSent').textContent=`${s.sent} / ${s.q}`;
   $('tgHeap').textContent=Math.round(s.heap/1024)+' KB';
   $('tgTestBtn').disabled=s.st<2;
+  $('tgFiltUsed').textContent=`Running since the last filter change: ${Math.floor(s.filt.h)} h`+(s.filt.at?` (changed ${new Date(s.filt.at*1000).toLocaleDateString()})`:'');
   const r=$('tgRej');r.style.display=s.rej?'block':'none';
   if(s.rej)r.innerHTML=`Rejected a message from <b>${esc(s.rej.name)}</b> (chat ID ${esc(s.rej.id)}), ${dur(s.rej.ago)} ago. `+
     `<button class="btn" onclick="tgAdd()">Add</button>`;TGREJ=s.rej}
@@ -1157,9 +1163,11 @@ async function saveTg(){readTgChats();
   const q={section:'tg',on:$('tgOn').checked?1:0,tok:$('tgTok').value.trim(),poll:$('tgPoll').value,
     link:+$('tgEvLink').checked,boot:+$('tgEvBoot').checked,sens:+$('tgEvSens').checked,sensMin:$('tgSensMin').value,wall:+$('tgEvWall').checked,
     frost:+$('tgEvFrost').checked,frostT:$('tgFrostT').value,hot:+$('tgEvHot').checked,hotT:$('tgHotT').value,
-    byp:+$('tgEvByp').checked,spl:+$('tgEvSpl').checked,rate:$('tgRate').value,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
-  TGCH.forEach((c,i)=>{q['id'+i]=c[0];q['nm'+i]=c[1]});
+    byp:+$('tgEvByp').checked,spl:+$('tgEvSpl').checked,filt:+$('tgEvFilt').checked,filtH:$('tgFiltH').value,health:+$('tgEvHealth').checked,rate:$('tgRate').value,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
+  TGCH.forEach((c,i)=>{q['id'+i]=c[0];q['nm'+i]=c[1];q['al'+i]=c[2]?1:0;q['rp'+i]=c[3]?1:0});
   if(done(await call('/api/config',q),'Telegram saved')){await loadConfig();loadTg()}}
+async function tgFiltReset(){if(!confirm('Start counting filter hours from zero?'))return;
+  if(done(await call('/api/filter/reset'),'Filter hours reset'))loadTg()}
 async function tgTest(){if(done(await call('/api/tg/test'),'Test message sent'))loadTg()}
 setInterval(()=>{if(TAB=='tg'&&!document.hidden)loadTg()},5000);
 
