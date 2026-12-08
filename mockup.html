@@ -178,9 +178,16 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <span class="mut">Presets:</span>
         <button class="btn" onclick="preset(2,2)">Night (2)</button>
         <button class="btn" onclick="preset(5,5)">Normal (5)</button>
-        <button class="btn" onclick="preset(10,10)">Boost (10)</button>
+        <button class="btn" onclick="preset(10,10)">Max (10)</button>
         <button class="btn" onclick="preset(4,6)">Overpressure (S4 / E6)</button>
       </div>
+      <div class="row" style="margin-top:8px">
+        <span class="mut">Modes:</span>
+        <button class="btn" id="prBoost" onclick="prSet('boost')">🚀 Boost</button>
+        <button class="btn" id="prAway" onclick="prSet('away')">🏖 Away</button>
+        <button class="btn" id="prStop" onclick="prSet('stop')" style="display:none">⏹ Stop and go back</button>
+      </div>
+      <div class="note" id="prNote" style="display:none"></div>
     </div>
     <div class="card">
       <h3>Status <span class="reg">R18 / R19 / R22</span></h3>
@@ -268,6 +275,19 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td>Restore delay after link up</td><td><input type="number" id="rstDelay" min="0" max="600"> s</td></tr>
       </table>
       <div class="row"><button class="btn pri" onclick="saveRst()">Save</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Boost and Away</h3>
+      <div class="mut">Started from the Dashboard or the Telegram bot. Both remember the state before (on/off and speeds) and go back to it when they end.</div>
+      <table style="margin-top:8px">
+        <tr><td><b>🚀 Boost</b> speed</td><td style="white-space:nowrap">S <input type="number" id="prBs" min="1" max="10" style="width:52px"> / E <input type="number" id="prBe" min="1" max="10" style="width:52px"></td></tr>
+        <tr><td>for</td><td><input type="number" id="prBm" min="5" max="240" step="5"> min, then back</td></tr>
+        <tr><td><b>🏖 Away</b> speed</td><td style="white-space:nowrap">S <input type="number" id="prAs" min="1" max="10" style="width:52px"> / E <input type="number" id="prAe" min="1" max="10" style="width:52px"></td></tr>
+        <tr><td></td><td class="mut">until stopped</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Temperature rules pause while a mode runs. A manual change (web, bot or wall controller) or a weekly timer switch ends the mode and keeps the new state. If the controller restarts during Boost, it goes back once the time is synced.</div>
+      <div class="row"><button class="btn pri" onclick="savePr()">Save</button></div>
     </div>
 
     <div class="card" id="acCard">
@@ -432,7 +452,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <div class="card">
       <h3>Reports</h3>
       <div class="row"><label class="switch"><input type="checkbox" id="tgRepOn"><span class="slider"></span></label> <b>Daily summary</b> at <input type="time" id="tgRepAt"></div>
-      <div class="mut">Run hours, heat kept and lost, fan electricity and free cooling, plus min / average / max of RA, SA and FR (outdoor). Sent only when the controller time is synced. /today and /week answer with the same figures on request.</div>
+      <div class="mut">Runtime, heat kept and lost, fan electricity, plus min / average / max of RA, SA and FR (outdoor), as a small table. Sent once a day, only to the chats with <b>Report</b> on and only when the controller time is synced. /today answers with the same figures for today so far, /week with one row per day.</div>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
     </div>
 
@@ -440,8 +460,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <h3>Bot commands</h3>
       <div style="overflow-x:auto"><table>
         <tr><th>Command</th><th>What it does</th></tr>
-        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
-        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · ByPass cond · Split ACs · Refresh</td></tr>
+        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · Boost · Away · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
+        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Boost · Away (or Stop) · ByPass cond · Split ACs · Refresh</td></tr>
         <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
         <tr><td><code>/bypass</code></td><td>ByPass cond: state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
@@ -449,7 +469,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
           protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
           recorded commands: one button per command<br>
           off timer: 30 min · 1 h · 2 h · 4 h · Cancel</td></tr>
-        <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far, or one line per day for the last 7 days</td></tr>
+        <tr><td><code>/boost</code> · <code>/away</code> · <code>/stop</code></td><td>Boost (high speed for a while, then back) or Away (low speed until stopped); /stop goes back to the state before. Also as buttons under /status</td></tr>
+        <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far (with min / avg / max temperatures), or a table with one row per day for the last 7 days</td></tr>
         <tr><td><code>/help</code></td><td>This list</td></tr>
       </table></div>
       <div class="mut" style="margin-top:6px">The commands are also in Telegram's <b>Menu</b> button next to the text field, so nothing has to be typed. Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
@@ -580,6 +601,7 @@ const C={link:{addr:14,baud:4800,fmt:0,poll:2,to:300,wfc:6},rst:{on:1,delay:10},
   tmr:{on:0,rev:0,d:[0,1,2,3,4,5,6].map(d=>d<5?[[1,390,540],[1,1020,1380]]:[[1,480,1410],[0,0,0]])},
   en:{hp:4.32,ep:4.32,flow:[0,35,70,105,140,175,210,245,280,315,350],fanw:[0,8,11,15,20,27,36,48,63,85,112]},
   ac:{on:1,tgt:21,d:2,hyst:1,hold:5,hrs:0,from:1320,to:480},
+  pr:{bs:10,be:10,bm:30,as:2,ae:2},
   // Telegram (own NVS key "tg"); tok is always masked in GET, the real token never leaves the controller
   tg:{on:1,tok:'',poll:5,chats:[['123456789','Me',1,1],['-1001234567890','Family group',0,1],['555000111','Installer',1,0]],
     ev:{link:1,boot:1,sens:1,sensMin:10,wall:0,frost:1,frostT:5,hot:0,hotT:28,byp:1,spl:1,filt:1,filtH:2000,health:1,rate:30},rep:{on:1,at:1260}}};
@@ -591,6 +613,8 @@ const des={on:1,s:5,e:5};
 let okc=1532,errc=4,lastErr='timeout',lastErrAt=T0-14*60000,lastPoll=T0,lastRst=0,act=-2,tmrLast='',manualAt=0,cleared=0,lastKey=-1;
 // ByPass cond runtime (mirrors acTick in the firmware): st 0 off, 1 waiting, 2 cooling, 3 blocked
 const AC={st:0,why:'',relay:0,since:T0,lastSw:0,manOff:0,turnedOn:0};
+// Boost / Away (mirrors prStart / prEnd / prTick): m 0 none, 1 boost, 2 away; prev = state to go back to
+const PR={m:0,prev:null,end:0};
 const LOG=[];
 function addLog(m){const d=new Date();LOG.push(`${pad(d.getDate())}.${pad(d.getMonth()+1)} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}  ${m}`);if(LOG.length>60)LOG.shift()}
 const tp=r=>R[r]-40;
@@ -613,7 +637,7 @@ function match(r,o,rm,h){const n=v=>v!=null;
   if(n(r[1])&&o<r[1]-h)return false;if(n(r[2])&&o>=r[2]+h)return false;
   if(n(r[3])&&rm<r[3]-h)return false;if(n(r[4])&&rm>=r[4]+h)return false;
   if(r[5]==1&&!(o<=rm-(r[6]-h)))return false;if(r[5]==2&&!(o>rm-h))return false;return true}
-function evalRules(){if(!C.rules.on||R[9]!==1){act=-2;return}
+function evalRules(){if(PR.m)return;if(!C.rules.on||R[9]!==1){act=-2;return}
   const o=tp(15),rm=tp(12),L=C.rules.list;let c=L.findIndex(r=>r[0]&&match(r,o,rm,0));
   if(act>=0&&act<L.length&&L[act][0]&&match(L[act],o,rm,C.rules.hyst)&&(c<0||c>=act))c=act;
   if(c==act)return;act=c;
@@ -621,7 +645,7 @@ function evalRules(){if(!C.rules.on||R[9]!==1){act=-2;return}
   else if(C.rules.fb==1&&(lv(R[10])!=5||lv(R[11])!=5))setSpeeds(5,5,'No rule matched')}
 
 // ---- weekly timer (mirrors timerSwitch / applyTimerNow / timerTick)
-function tmrSwitch(on,src){if(on){if(R[9]!==1)setPower(1,src);if(!C.rules.on&&(lv(R[10])!=des.s||lv(R[11])!=des.e))setSpeeds(des.s,des.e,src)}
+function tmrSwitch(on,src){prEnd(false,src);if(on){if(R[9]!==1)setPower(1,src);if(!C.rules.on&&(lv(R[10])!=des.s||lv(R[11])!=des.e))setSpeeds(des.s,des.e,src)}
   else if(AC.relay){addLog(`${src} OFF skipped: ByPass cond is cooling`)}   // ByPass cond wins over the timer
   else if(R[9]===1)setPower(0,src);
   if(on)AC.manOff=0;
@@ -642,7 +666,14 @@ function state(){const now=Date.now();
       echo:false,single:false,addr:C.link.addr,baud:C.link.baud,fmt:FMT[C.link.fmt]},
     r:R.slice(),live:live(),des:{valid:1,on:des.on,s:des.s,e:des.e},rst:{last:lastRst,pend:-1},rule:{on:C.rules.on,act},
     tmr:{on:C.tmr.on,manual:manualAt?Math.floor((now-manualAt)/1000):-1,last:tmrLast},
-    ac:{on:C.ac.on,st:AC.st,why:AC.why,relay:AC.relay,ago:Math.floor((now-AC.since)/1000)}}}
+    ac:{on:C.ac.on,st:AC.st,why:AC.why,relay:AC.relay,ago:Math.floor((now-AC.since)/1000)},
+    pr:{m:PR.m,s:PR.m==1?C.pr.bs:C.pr.as,e:PR.m==1?C.pr.be:C.pr.ae,left:PR.m==1?Math.max(0,Math.floor((PR.end-now)/1000)):-1,prev:PR.prev||{on:0,s:0,e:0}}}}
+function prStart(m,src){if(!PR.m)PR.prev={on:R[9]===1?1:0,s:lv(R[10]),e:lv(R[11])};PR.m=m;
+  const s=m==1?C.pr.bs:C.pr.as,e=m==1?C.pr.be:C.pr.ae;PR.end=m==1?Date.now()+C.pr.bm*60000:0;
+  if(R[9]!==1)setPower(1,src);setSpeeds(s,e,src);addLog(`${src}: ${m==1?'Boost for '+C.pr.bm+' min':'Away'} started`)}
+function prEnd(back,src){if(!PR.m)return;const p=PR.prev;PR.m=0;
+  if(back){if(p.on){if(R[9]!==1)setPower(1,src);setSpeeds(p.s,p.e,src)}else setPower(0,src)}
+  addLog(`${src}: ${back?'back to '+(p.on?`ON S${p.s} / E${p.e}`:'OFF'):'mode ended, keeping the new state'}`)}
 
 // ---- ByPass cond (mirrors acTick): relay 1 = bypass dry contact; the timer does not stop cooling
 const f1=v=>(Math.round(v*10)/10).toString();
@@ -688,6 +719,8 @@ function configSet(q){const s=q.section;
       D.push(day)}
     C.tmr.d=D;C.tmr.on=+q.on?1:0;C.tmr.rev=Math.max(0,Math.min(1440,+q.rev||0));lastKey=-1;
     addLog(`Weekly timer saved (${C.tmr.on?'enabled':'disabled'})`);applyTimerNow('Timer (saved)')}
+  else if(s=='pr'){const n=(k,lo,hi,d)=>{const v=numOrNull(q[k]);return v==null||isNaN(v)?d:Math.max(lo,Math.min(hi,Math.round(v)))};
+    C.pr={bs:n('bs',1,10,10),be:n('be',1,10,10),bm:n('bm',5,240,30),as:n('as',1,10,2),ae:n('ae',1,10,2)};addLog('Boost and Away saved')}
   else if(s=='ac'){const n=(k,lo,hi,d)=>{const v=numOrNull(q[k]);return v==null||isNaN(v)?d:Math.max(lo,Math.min(hi,Math.round(v)))};   // integers only
     const fr=n('from',0,1439,1320),to=n('to',0,1439,480),hrs=+q.hrs?1:0;
     if(hrs&&fr==to)return{ok:false,err:'start and end time must differ'};
@@ -860,8 +893,10 @@ function route(p,m,q){
   if(p=='/api/state')return state();
   if(p=='/api/log')return LOG.slice();
   if(p=='/api/config')return m=='GET'?JSON.parse(JSON.stringify(C)):configSet(q);
-  if(p=='/api/power'){setPower(+q.on==1,'Web');AC.manOff=+q.on==1?0:1;acTick();if(C.tmr.on)manualAt=Date.now();return{ok:true}}
-  if(p=='/api/speed'){setSpeeds(+q.s||0,+q.e||0,'Web');if(C.tmr.on)manualAt=Date.now();return{ok:true}}
+  if(p=='/api/preset'){const m=q.m;if(m=='stop'){if(!PR.m)return{ok:false,err:'no mode is running'};prEnd(true,'Web')}
+    else if(m=='boost'||m=='away')prStart(m=='boost'?1:2,'Web');else return{ok:false,err:'unknown mode'};return{ok:true}}
+  if(p=='/api/power'){prEnd(false,'Web');setPower(+q.on==1,'Web');AC.manOff=+q.on==1?0:1;acTick();if(C.tmr.on)manualAt=Date.now();return{ok:true}}
+  if(p=='/api/speed'){prEnd(false,'Web');setSpeeds(+q.s||0,+q.e||0,'Web');if(C.tmr.on)manualAt=Date.now();return{ok:true}}
   if(p=='/api/write')return regWrite(q);
   if(p=='/api/addr'){const v=+q.v;if(!(v>=1&&v<=16))return{ok:false,err:'address must be 1..16'};
     addLog(`Modbus address changed ${C.link.addr} -> ${v}`);wr(8,v);C.link.addr=v;return{ok:true}}
@@ -892,7 +927,7 @@ setInterval(()=>{lastPoll=Date.now();okc+=2;
   R[18]=(R[18]&~6)|(byp?2:4);
   R[12]=62+(Math.random()<.2?1:0);R[15]=44+(Math.random()<.3?1:0);
   R[14]=byp?R[15]+1:57+(Math.random()<.3?1:0);R[13]=byp?R[12]-1:49+(Math.random()<.3?-1:0);
-  if(!byp&&!(R[18]&8)&&Math.random()<.01){R[18]|=8;setTimeout(()=>R[18]&=~8,20000)}evalRules();timerTick();acTick();spTick();
+  if(!byp&&!(R[18]&8)&&Math.random()<.01){R[18]|=8;setTimeout(()=>R[18]&=~8,20000)}if(PR.m==1&&Date.now()>=PR.end)prEnd(true,'Boost end');evalRules();timerTick();acTick();spTick();
   if(TG.st==2&&Date.now()-TG.okAt>=C.tg.poll*1000)TG.okAt=Date.now()},2000);
 })();
 // ===================== END MOCK BACKEND =====================
@@ -988,6 +1023,15 @@ async function setSpeed(reg,l){let s=lvl(R[10]),e=lvl(R[11]);
   if(s<0||e<0){toast('Current speed unknown');return}
   done(await call('/api/speed',{s,e}))}
 async function preset(s,e){$('linkFans').checked=(s==e);localStorage.linkFans=s==e?1:0;renderFans();done(await call('/api/speed',{s,e}),`Speeds set: S${s} / E${e}`)}
+async function prSet(m){done(await call('/api/preset',{m}),m=='stop'?'Back to the previous state':m=='boost'?'Boost started':'Away started')}
+function renderPr(){const p=S.pr;if(!p)return;const n=$('prNote'),on=p.m>0;
+  $('prBoost').textContent=`🚀 Boost ${CFG?CFG.pr.bm:30} min`;
+  $('prBoost').classList.toggle('pri',p.m==1);$('prAway').classList.toggle('pri',p.m==2);$('prStop').style.display=on?'':'none';
+  n.style.display=on?'block':'none';if(!on)return;
+  const back=p.prev.on?`ON · S${p.prev.s} / E${p.prev.e}`:'OFF';
+  n.innerHTML=p.m==1?`<b>🚀 Boost</b> · S${p.s} / E${p.e} · ${dur(p.left)} left, then back to ${back}`
+    :`<b>🏖 Away</b> · S${p.s} / E${p.e} · until stopped, then back to ${back}`}
+async function savePr(){if(done(await call('/api/config',{section:'pr',bs:$('prBs').value,be:$('prBe').value,bm:$('prBm').value,as:$('prAs').value,ae:$('prAe').value}),'Boost and Away saved'))loadConfig()}
 function renderFans(){speedButtons('spSup',10);speedButtons('spExh',11);
   $('exhBlock').style.display=$('linkFans').checked?'none':'block';
   $('supCode').textContent=R[10]==null?'':`level ${lvl(R[10])} (code ${R[10]})`+($('linkFans').checked?' — applies to both fans':'');
@@ -999,7 +1043,7 @@ function renderDash(){
   $('pwr').classList.toggle('on',unitOn());$('pwrTxt').textContent=R[9]==null?'--':unitOn()?'ON':'OFF';
   $('modeTxt').textContent='Speed: '+(S.rule.on?'temperature rules'+(S.rule.act>=0?` (rule ${S.rule.act+1})`:''):'manual')+(S.tmr.on?' · timer on':'')+(S.ac&&S.ac.st==2?' · ByPass cond cooling':'');
   $('extIn').textContent=R[16]==null?'--':R[16]?'closed':'open';
-  renderFans();
+  renderFans();renderPr();
   const b=R[18];
   $('flags').innerHTML=b==null?'--':(b&1?flag('FIRE ALARM','err'):flag('Fire alarm: no'))+
     (b&2?flag('Bypass OPEN','on'):'')+(b&4?flag('Bypass closed'):'')+(b&8?flag('Defrosting','warn'):flag('Defrost: idle'));
@@ -1260,7 +1304,8 @@ async function loadConfig(){
   $('timerOn').checked=!!c.tmr.on;$('rev').value=c.tmr.rev;TIMER=c.tmr.d.map(d=>d.map(p=>p.slice()));renderTimer();
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
-  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits()}
+  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits();
+  $('prBs').value=c.pr.bs;$('prBe').value=c.pr.be;$('prBm').value=c.pr.bm;$('prAs').value=c.pr.as;$('prAe').value=c.pr.ae}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}

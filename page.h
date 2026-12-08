@@ -182,9 +182,16 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <span class="mut">Presets:</span>
         <button class="btn" onclick="preset(2,2)">Night (2)</button>
         <button class="btn" onclick="preset(5,5)">Normal (5)</button>
-        <button class="btn" onclick="preset(10,10)">Boost (10)</button>
+        <button class="btn" onclick="preset(10,10)">Max (10)</button>
         <button class="btn" onclick="preset(4,6)">Overpressure (S4 / E6)</button>
       </div>
+      <div class="row" style="margin-top:8px">
+        <span class="mut">Modes:</span>
+        <button class="btn" id="prBoost" onclick="prSet('boost')">🚀 Boost</button>
+        <button class="btn" id="prAway" onclick="prSet('away')">🏖 Away</button>
+        <button class="btn" id="prStop" onclick="prSet('stop')" style="display:none">⏹ Stop and go back</button>
+      </div>
+      <div class="note" id="prNote" style="display:none"></div>
     </div>
     <div class="card">
       <h3>Status <span class="reg">R18 / R19 / R22</span></h3>
@@ -272,6 +279,19 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td>Restore delay after link up</td><td><input type="number" id="rstDelay" min="0" max="600"> s</td></tr>
       </table>
       <div class="row"><button class="btn pri" onclick="saveRst()">Save</button></div>
+    </div>
+
+    <div class="card">
+      <h3>Boost and Away</h3>
+      <div class="mut">Started from the Dashboard or the Telegram bot. Both remember the state before (on/off and speeds) and go back to it when they end.</div>
+      <table style="margin-top:8px">
+        <tr><td><b>🚀 Boost</b> speed</td><td style="white-space:nowrap">S <input type="number" id="prBs" min="1" max="10" style="width:52px"> / E <input type="number" id="prBe" min="1" max="10" style="width:52px"></td></tr>
+        <tr><td>for</td><td><input type="number" id="prBm" min="5" max="240" step="5"> min, then back</td></tr>
+        <tr><td><b>🏖 Away</b> speed</td><td style="white-space:nowrap">S <input type="number" id="prAs" min="1" max="10" style="width:52px"> / E <input type="number" id="prAe" min="1" max="10" style="width:52px"></td></tr>
+        <tr><td></td><td class="mut">until stopped</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Temperature rules pause while a mode runs. A manual change (web, bot or wall controller) or a weekly timer switch ends the mode and keeps the new state. If the controller restarts during Boost, it goes back once the time is synced.</div>
+      <div class="row"><button class="btn pri" onclick="savePr()">Save</button></div>
     </div>
 
     <div class="card" id="acCard">
@@ -436,7 +456,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <div class="card">
       <h3>Reports</h3>
       <div class="row"><label class="switch"><input type="checkbox" id="tgRepOn"><span class="slider"></span></label> <b>Daily summary</b> at <input type="time" id="tgRepAt"></div>
-      <div class="mut">Run hours, heat kept and lost, fan electricity and free cooling, plus min / average / max of RA, SA and FR (outdoor). Sent only when the controller time is synced. /today and /week answer with the same figures on request.</div>
+      <div class="mut">Runtime, heat kept and lost, fan electricity, plus min / average / max of RA, SA and FR (outdoor), as a small table. Sent once a day, only to the chats with <b>Report</b> on and only when the controller time is synced. /today answers with the same figures for today so far, /week with one row per day.</div>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
     </div>
 
@@ -444,8 +464,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <h3>Bot commands</h3>
       <div style="overflow-x:auto"><table>
         <tr><th>Command</th><th>What it does</th></tr>
-        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
-        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · ByPass cond · Split ACs · Refresh</td></tr>
+        <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · Boost · Away · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
+        <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Boost · Away (or Stop) · ByPass cond · Split ACs · Refresh</td></tr>
         <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
         <tr><td><code>/bypass</code></td><td>ByPass cond: state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
@@ -453,7 +473,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
           protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
           recorded commands: one button per command<br>
           off timer: 30 min · 1 h · 2 h · 4 h · Cancel</td></tr>
-        <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far, or one line per day for the last 7 days</td></tr>
+        <tr><td><code>/boost</code> · <code>/away</code> · <code>/stop</code></td><td>Boost (high speed for a while, then back) or Away (low speed until stopped); /stop goes back to the state before. Also as buttons under /status</td></tr>
+        <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far (with min / avg / max temperatures), or a table with one row per day for the last 7 days</td></tr>
         <tr><td><code>/help</code></td><td>This list</td></tr>
       </table></div>
       <div class="mut" style="margin-top:6px">The commands are also in Telegram's <b>Menu</b> button next to the text field, so nothing has to be typed. Adding ACs, the IR scan, recording commands and relay assignment stay on the Split ACs tab (the scan needs the remote next to the controller). Every bot action is written to the log with the chat name.</div>
@@ -656,6 +677,15 @@ async function setSpeed(reg,l){let s=lvl(R[10]),e=lvl(R[11]);
   if(s<0||e<0){toast('Current speed unknown');return}
   done(await call('/api/speed',{s,e}))}
 async function preset(s,e){$('linkFans').checked=(s==e);localStorage.linkFans=s==e?1:0;renderFans();done(await call('/api/speed',{s,e}),`Speeds set: S${s} / E${e}`)}
+async function prSet(m){done(await call('/api/preset',{m}),m=='stop'?'Back to the previous state':m=='boost'?'Boost started':'Away started')}
+function renderPr(){const p=S.pr;if(!p)return;const n=$('prNote'),on=p.m>0;
+  $('prBoost').textContent=`🚀 Boost ${CFG?CFG.pr.bm:30} min`;
+  $('prBoost').classList.toggle('pri',p.m==1);$('prAway').classList.toggle('pri',p.m==2);$('prStop').style.display=on?'':'none';
+  n.style.display=on?'block':'none';if(!on)return;
+  const back=p.prev.on?`ON · S${p.prev.s} / E${p.prev.e}`:'OFF';
+  n.innerHTML=p.m==1?`<b>🚀 Boost</b> · S${p.s} / E${p.e} · ${dur(p.left)} left, then back to ${back}`
+    :`<b>🏖 Away</b> · S${p.s} / E${p.e} · until stopped, then back to ${back}`}
+async function savePr(){if(done(await call('/api/config',{section:'pr',bs:$('prBs').value,be:$('prBe').value,bm:$('prBm').value,as:$('prAs').value,ae:$('prAe').value}),'Boost and Away saved'))loadConfig()}
 function renderFans(){speedButtons('spSup',10);speedButtons('spExh',11);
   $('exhBlock').style.display=$('linkFans').checked?'none':'block';
   $('supCode').textContent=R[10]==null?'':`level ${lvl(R[10])} (code ${R[10]})`+($('linkFans').checked?' — applies to both fans':'');
@@ -667,7 +697,7 @@ function renderDash(){
   $('pwr').classList.toggle('on',unitOn());$('pwrTxt').textContent=R[9]==null?'--':unitOn()?'ON':'OFF';
   $('modeTxt').textContent='Speed: '+(S.rule.on?'temperature rules'+(S.rule.act>=0?` (rule ${S.rule.act+1})`:''):'manual')+(S.tmr.on?' · timer on':'')+(S.ac&&S.ac.st==2?' · ByPass cond cooling':'');
   $('extIn').textContent=R[16]==null?'--':R[16]?'closed':'open';
-  renderFans();
+  renderFans();renderPr();
   const b=R[18];
   $('flags').innerHTML=b==null?'--':(b&1?flag('FIRE ALARM','err'):flag('Fire alarm: no'))+
     (b&2?flag('Bypass OPEN','on'):'')+(b&4?flag('Bypass closed'):'')+(b&8?flag('Defrosting','warn'):flag('Defrost: idle'));
@@ -928,7 +958,8 @@ async function loadConfig(){
   $('timerOn').checked=!!c.tmr.on;$('rev').value=c.tmr.rev;TIMER=c.tmr.d.map(d=>d.map(p=>p.slice()));renderTimer();
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
-  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits()}
+  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits();
+  $('prBs').value=c.pr.bs;$('prBe').value=c.pr.be;$('prBm').value=c.pr.bm;$('prAs').value=c.pr.as;$('prAe').value=c.pr.ae}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}

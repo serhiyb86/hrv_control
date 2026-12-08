@@ -168,7 +168,7 @@ typedef TgCfgT<TG_CHATS> TgCfg;
 typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migration
 // Outgoing request. kind 0 sendMessage, 1 editMessageText (msgId), 2 answerCallbackQuery (cbId, text = toast),
 // 3 setMyCommands (text = JSON body). kb = inline keyboard rows (JSON array), empty for none.
-struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; };
+struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; bool html = false; };   // html: parse_mode HTML
 struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a chat (kind 1), sent with [Send]
 // Notification extras, own NVS key "tn" so the "tg" blob stays as it is. al / rp: bit i = chat slot i gets
 // the alerts / the daily summary. No "tn" key yet (older firmware): every chat gets both.
@@ -178,6 +178,12 @@ struct TnCfg { uint32_t magic; uint16_t al, rp; uint8_t evFilt, evHealth; uint16
 const uint32_t FILT_MAGIC = 0x46494C31;   // "FIL1"
 struct FiltCnt { uint32_t magic; uint32_t runMin, resetT; };   // resetT = time of the last reset, 0 = unknown
 // Alert keys: rate limit and "was sent" state for each (a recovery line only follows a sent alert)
+// Boost / Away. Settings: NVS key "pr". Running mode and the state to go back to: key "prs" (written on start / end),
+// so a Boost interrupted by a restart still goes back.
+const uint32_t PR_MAGIC = 0x50523031;    // "PR01"
+struct PrCfg { uint32_t magic; uint8_t bs, be, bm, as, ae; };   // boost speeds and minutes, away speeds
+const uint32_t PRS_MAGIC = 0x50525331;   // "PRS1"
+struct PrRun { uint32_t magic; uint8_t m, pOn, pS, pE; uint32_t endT; };   // m 0 none, 1 boost, 2 away; endT 0 = unknown
 enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_N };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
@@ -276,6 +282,10 @@ TgPend tgPend[TG_CHATS];
 
 TnCfg tn;
 FiltCnt filt;
+PrCfg pr;
+PrRun prs;
+uint32_t prEndMs = 0;                        // Boost end by millis (used while the time is not synced)
+uint32_t repDay = 0;                         // day (local midnight) of the last daily summary, NVS key "trep"
 uint32_t tnLastMs[TN_N]; bool tnOpen[TN_N];  // last alert sent per key; alert sent and not yet cleared
 String tnBuf; uint32_t tnBufMs = 0;          // lines of the alert message being collected (sent after 3 s of quiet)
 bool tnBootDue = true;                       // "controller restarted" not queued yet
@@ -409,6 +419,13 @@ void loadConfig() {
   if (tn.magic != TN_MAGIC) tn = {TN_MAGIC, 0x3FF, 0x3FF, 1, 1, 2000};
   if (prefs.getBytesLength("filt") == sizeof filt) prefs.getBytes("filt", &filt, sizeof filt);
   if (filt.magic != FILT_MAGIC) filt = {FILT_MAGIC, 0, 0};
+  if (prefs.getBytesLength("pr") == sizeof pr) prefs.getBytes("pr", &pr, sizeof pr);
+  if (pr.magic != PR_MAGIC) pr = {PR_MAGIC, 10, 10, 30, 2, 2};
+  if (prefs.getBytesLength("prs") == sizeof prs) prefs.getBytes("prs", &prs, sizeof prs);
+  if (prs.magic != PRS_MAGIC || prs.m > 2) prs = {PRS_MAGIC, 0, 0, 5, 5, 0};
+  // Boost running at the restart: wait up to 5 min for NTP to know the end; without a stored end, go back at once
+  if (prs.m == 1) prEndMs = prs.endT ? 300000UL : 0;
+  repDay = prefs.getULong("trep", 0);
 }
 
 // "TG01" (3 chats) -> "TG02" (10 chats): same fields, longer chat lists
@@ -440,6 +457,8 @@ void saveAc() { prefs.putBytes("ac", &ac, sizeof ac); }
 void saveTg() { prefs.putBytes("tg", &tg, sizeof tg); }
 void saveTn() { prefs.putBytes("tn", &tn, sizeof tn); }
 void saveFilt() { prefs.putBytes("filt", &filt, sizeof filt); }
+void savePr() { prefs.putBytes("pr", &pr, sizeof pr); }
+void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 
 void saveDesiredIfDirty() {
   if (desDirty && millis() - desDirtyMs > 30000) {
@@ -611,6 +630,7 @@ void adoptState() {
   if (on && s >= 0 && e >= 0) setDesired(on, s, e); else setDesired(on, -1, -1);
   manualMs = millis();
   if (powerChanged) acManOff = !on;   // switched off on the wall controller: ByPass cond waits like after a manual OFF
+  prEnd(false, "Wall controller");
   addLog("Changed on the unit: %s S%d / E%d", on ? "ON" : "OFF", s, e);
   if (tg.evWall) tnAlert(TN_WALL, String("🎛 Changed on the wall controller: ") + (on ? "ON · supply " + tgLvl(s) + " · exhaust " + tgLvl(e) : String("OFF")));
 }
@@ -675,6 +695,7 @@ void evalRules() {
 // Turns the unit on with the fan speeds last set on the Dashboard (stored state), or off.
 bool timerSwitch(bool on, const char *src) {
   bool ok = true;
+  if (prs.m) { prEnd(false, src); setDesired(-1, prs.pS, prs.pE); }   // the timer takes over with the speeds from before the mode
   if (on) {
     if (!unitOn()) ok = setPower(true, src);
     if (ok && !cfg.rulesOn && des.valid && (supLvl() != des.sup || exhLvl() != des.exh))
@@ -825,6 +846,55 @@ String acApply(AcCfg a, const char *src) {
   addLog("%s: ByPass cond saved (%s, desired %d °C, delta %d °C)", src, ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
   acTick();
   return "";
+}
+
+// ============================================================ Boost / Away
+// Boost: pr.bs / pr.be for pr.bm minutes, then back. Away: pr.as / pr.ae until stopped. Both remember the state
+// before (prs.pOn / pS / pE). A manual change, the wall controller or the weekly timer ends the mode without going back.
+const char *prName(int m) { return m == 1 ? "Boost" : "Away"; }
+
+String prStart(int m, const char *src) {   // returns an error text, empty when started
+  if (!linkOk) return "no link to the unit";
+  if (!prs.m) {
+    prs.pOn = unitOn();
+    prs.pS = supLvl() >= 0 ? supLvl() : des.sup;
+    prs.pE = exhLvl() >= 0 ? exhLvl() : des.exh;
+  }
+  prs.m = m;
+  prs.endT = m == 1 && timeValid() ? nowT() + pr.bm * 60UL : 0;
+  prEndMs = millis() + pr.bm * 60000UL;
+  savePrs();
+  int s = m == 1 ? pr.bs : pr.as, e = m == 1 ? pr.be : pr.ae;
+  bool ok = unitOn() || setPower(true, src);
+  if (ok) ok = setSpeeds(s, e, src);
+  acManOff = false;
+  if (m == 1) addLog("%s: Boost S%d / E%d for %d min", src, s, e, pr.bm);
+  else addLog("%s: Away S%d / E%d", src, s, e);
+  return ok ? String("") : "write failed: " + mbLastErr;
+}
+
+void prEnd(bool back, const char *src) {
+  if (!prs.m) return;
+  int m = prs.m;
+  prs.m = 0;
+  savePrs();
+  if (!back) { addLog("%s: %s ended, keeping the new state", src, prName(m)); return; }
+  addLog("%s: %s ended, back to %s S%d / E%d", src, prName(m), prs.pOn ? "ON" : "OFF", prs.pS, prs.pE);
+  if (prs.pOn) { if (unitOn() || setPower(true, src)) setSpeeds(prs.pS, prs.pE, src); }
+  else { setDesired(-1, prs.pS, prs.pE); if (unitOn()) setPower(false, src); }
+}
+
+uint32_t prLeft() {   // seconds of Boost left
+  if (prs.m != 1) return 0;
+  if (prs.endT && timeValid()) return prs.endT > nowT() ? prs.endT - nowT() : 0;
+  int32_t l = (int32_t)(prEndMs - millis());
+  return l > 0 ? l / 1000 : 0;
+}
+
+void prTick() {
+  if (prs.m != 1 || !linkOk || restorePending) return;
+  bool due = prs.endT && timeValid() ? nowT() >= prs.endT : (int32_t)(millis() - prEndMs) >= 0;
+  if (due) prEnd(true, "Boost end");
 }
 
 // ============================================================ split ACs (IR)
@@ -1165,8 +1235,20 @@ void tgPush(const TgMsg &m) {
 }
 void tgQueue(int64_t chat, const String &text) { tgPush({chat, 0, 0, text, "", ""}); }
 void tgQueueAll(const String &text) { for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i]) tgQueue(tg.chat[i], text); }
-void tgScreenOut(int64_t chat, int32_t msgId, const String &text, const String &kb) {   // msgId 0 = new message, else edit it
-  tgPush({chat, msgId, (uint8_t)(msgId ? 1 : 0), text, kb.length() ? "[" + kb + "]" : String(""), ""});
+// msgId 0 = new message, else edit it. html: text uses Telegram's HTML (<b>, <pre>), everything else escaped by the caller.
+void tgScreenOutH(int64_t chat, int32_t msgId, const String &text, const String &kb, bool html) {
+  TgMsg m = {chat, msgId, (uint8_t)(msgId ? 1 : 0), text, kb.length() ? "[" + kb + "]" : String(""), ""};
+  m.html = html;
+  tgPush(m);
+}
+void tgScreenOut(int64_t chat, int32_t msgId, const String &text, const String &kb) { tgScreenOutH(chat, msgId, text, kb, false); }
+String hEsc(const String &s) {
+  String o; o.reserve(s.length() + 8);
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;"; else o += c;
+  }
+  return o;
 }
 void tgAnswer(const String &cbId, const String &toast) { tgPush({0, 0, 2, toast, "", cbId}); }
 
@@ -1227,6 +1309,7 @@ void tgSendNext() {
     body = "{\"chat_id\":" + i64s(m.chat);
     if (m.kind == 1) body += ",\"message_id\":" + String(m.msgId);
     body += ",\"text\":\"" + tgEsc(m.text) + "\"";
+    if (m.html) body += ",\"parse_mode\":\"HTML\"";
     if (m.kb.length()) body += ",\"reply_markup\":{\"inline_keyboard\":" + m.kb + "}";
     body += "}";
   }
@@ -1253,6 +1336,8 @@ void tgRegisterCommands() {
   static const char *const C[][2] = {
     {"menu", "Main menu"}, {"status", "Unit state, temperatures, ByPass cond, split ACs"},
     {"on", "Switch the unit on"}, {"off", "Switch the unit off"}, {"speed", "Fan speed: /speed 5 or /speed 5 4"},
+    {"boost", "Boost: high speed for a while, then back"}, {"away", "Away: low speed until stopped"},
+    {"stop", "Stop Boost / Away and go back"},
     {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"},
     {"today", "Energy report for today"}, {"week", "Energy report for the last 7 days"}, {"help", "List of commands"}};
   String b = "{\"commands\":[";
@@ -1333,8 +1418,12 @@ String tgStatusTxt() {
   t += "\n     Supply " + tgTemp(R_SA) + " · Exhaust " + tgTemp(R_OA);
   if (regOk[R_STATUS] && (regs[R_STATUS] & ST_DEFROST)) t += "\n❄️ Defrosting";
   if (regOk[R_ERR] && regs[R_ERR]) t += "\n⚠️ Unit error code " + String(regs[R_ERR]);
+  if (prs.m == 1) t += "\n🚀 Boost · " + tgDur(prLeft()) + " left";
+  else if (prs.m == 2) t += "\n🏖 Away · until stopped";
+  if (prs.m) t += String(", then back to ") + (prs.pOn ? "ON · supply " + String(prs.pS) + " · exhaust " + String(prs.pE) : String("OFF"));
   t += "\n⚙️ Speed: ";
-  if (!cfg.rulesOn) t += "manual";
+  if (prs.m) t += String(prName(prs.m)) + " (rules paused)";
+  else if (!cfg.rulesOn) t += "manual";
   else if (activeRule >= 0) t += "temperature rule " + String(activeRule + 1);
   else t += "temperature rules (none matches)";
   if (cfg.timerOn) {
@@ -1353,36 +1442,80 @@ String tgStatusTxt() {
   return t + tgUpdated();
 }
 
+// Reports are HTML: the figures go in a <pre> block so the columns line up (about 32 characters fit on a phone).
+String tgPad(const String &v, int w) { String o = v; while ((int)o.length() < w) o = " " + o; return o; }
+String tgF(float v, int dec, int w) { return tgPad(isnan(v) ? String("—") : String(v, dec), w); }
+
+// Runtime, energy and min / avg / max temperatures for [d0, d1). title is plain text.
+String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
+  Agg a;
+  eachHour(d0, d1, [&](const Sample &s) { a.add(s); });   // same figures as the Energy page
+  String t = "<b>" + hEsc(title) + "</b>";
+  if (a.w <= 0) return t + "\nThe unit has not run.";
+  float mn[3] = {NAN, NAN, NAN}, mx[3] = {NAN, NAN, NAN}; double sum[3] = {0, 0, 0}; int n[3] = {0, 0, 0};
+  eachMin(d0, d1, [&](const Sample &s) {   // minute averages, so min / max are of those
+    const float v[3] = {s.room, s.sup, s.out};
+    for (int i = 0; i < 3; i++) {
+      if (isnan(v[i])) continue;
+      if (!n[i] || v[i] < mn[i]) mn[i] = v[i];
+      if (!n[i] || v[i] > mx[i]) mx[i] = v[i];
+      sum[i] += v[i]; n[i]++;
+    }
+  });
+  t += "\n<pre>";
+  t += "Runtime    " + tgDur(a.w * 60);
+  t += "\nHeat kept  " + tgF(a.kept / 1000, 1, 5) + " kWh";
+  t += "\nHeat lost  " + tgF(a.lost / 1000, 1, 5) + " kWh";
+  t += "\nFans       " + tgF(a.fan / 1000, 2, 5) + " kWh";
+  t += "\n\n°C           min   avg   max";
+  const char *const L[3] = {"Room RA   ", "Supply SA ", "Outdoor FR"};
+  for (int i = 0; i < 3; i++)
+    t += String("\n") + L[i] + tgF(mn[i], 1, 6) + tgF(n[i] ? sum[i] / n[i] : NAN, 1, 6) + tgF(mx[i], 1, 6);
+  return t + "</pre>";
+}
+
 String tgReportToday() {
   if (!timeValid()) return "📊 Today\nThe controller time is not synced yet.";
-  uint32_t now = nowT(), d = dayStartOf(now);
-  Agg a;
-  eachHour(d, now + 1, [&](const Sample &s) { a.add(s); });
-  String t = "📊 Today";
-  if (a.w <= 0) return t + "\nThe unit has not run today." + tgUpdated();
-  Sample s = a.get(d);
-  t += "\nRuntime " + tgDur(a.w * 60);
-  t += "\nHeat kept " + String(a.kept / 1000, 1) + " kWh · lost " + String(a.lost / 1000, 1) + " kWh";
-  t += "\nFans " + String(a.fan / 1000, 2) + " kWh";
-  t += "\nAverage room " + String(s.room, 1) + " °C · outdoor " + String(s.out, 1) + " °C";
-  return t + tgUpdated();
+  uint32_t now = nowT();
+  return tgReportDay(dayStartOf(now), now + 1, "📊 Today") + hEsc(tgUpdated());
 }
 
 String tgReportWeek() {
   if (!timeValid()) return "📅 Last 7 days\nThe controller time is not synced yet.";
   uint32_t now = nowT(), d0 = dayStartOf(now);
   for (int i = 0; i < 6; i++) d0 = prevDay(d0);
-  String t = "📅 Last 7 days\nruntime · heat kept / lost · fans, kWh";
+  String t = "<b>📅 Last 7 days</b>\n<pre>Day      " + tgPad("Run", 5) + tgPad("Kept", 6) + tgPad("Lost", 6) + tgPad("Fans", 6);
+  t += "\n         " + tgPad("h", 5) + tgPad("kWh", 6) + tgPad("kWh", 6) + tgPad("kWh", 6);
   Agg all; int n = 0;
   eachDay(d0, now + 1, [&](const Sample &s) {
     struct tm tm; localTm(s.t, tm);
-    char b[24]; snprintf(b, sizeof b, "\n%s %02d.%02d  ", TG_DAY[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1);
-    t += b; t += tgDur(s.w * 60) + " · " + String(s.kept / 1000, 1) + " / " + String(s.lost / 1000, 1) + " · " + String(s.fan / 1000, 2);
+    char b[16]; snprintf(b, sizeof b, "\n%s %02d.%02d", TG_DAY[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1);
+    t += b; t += tgF(s.w / 60, 1, 5) + tgF(s.kept / 1000, 1, 6) + tgF(s.lost / 1000, 1, 6) + tgF(s.fan / 1000, 2, 6);
     all.add(s); n++;
   });
-  if (!n) return t + "\nThe unit has not run." + tgUpdated();
-  t += "\nTotal  " + tgDur(all.w * 60) + " · " + String(all.kept / 1000, 1) + " / " + String(all.lost / 1000, 1) + " · " + String(all.fan / 1000, 2);
-  return t + tgUpdated();
+  if (!n) return "<b>📅 Last 7 days</b>\nThe unit has not run." + hEsc(tgUpdated());
+  t += "\nTotal    " + tgF(all.w / 60, 1, 5) + tgF(all.kept / 1000, 1, 6) + tgF(all.lost / 1000, 1, 6) + tgF(all.fan / 1000, 2, 6);
+  return t + "</pre>" + hEsc(tgUpdated());
+}
+
+// Daily summary at tg.repAt to the chats with Report on. Once per day, also across restarts (repDay in NVS);
+// skipped when the controller was not running during the hour after the set time.
+void tgRepTick() {
+  static uint32_t lastMs = 0;
+  if (lastMs && millis() - lastMs < 20000) return;
+  lastMs = millis();
+  if (!tg.repOn || !tg.on || !tg.tok[0] || !(tn.rp & 0x3FF) || !timeValid()) return;
+  uint32_t now = nowT(), d = dayStartOf(now);
+  struct tm tm; localTm(now, tm);
+  int mod = tm.tm_hour * 60 + tm.tm_min;
+  if (repDay == d || mod < tg.repAt || mod >= tg.repAt + 60) return;
+  repDay = d;
+  prefs.putULong("trep", repDay);
+  char b[40]; snprintf(b, sizeof b, "📊 Daily summary · %s %02d.%02d", TG_DAY[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1);
+  String t = utf8Cut(tgReportDay(d, now + 1, b), 4000), kb;
+  kbRow(kb, tgB("📅 Week", "wk") + "," + tgB("📋 Status", "st"));
+  for (int i = 0; i < TG_CHATS; i++) if (tg.chat[i] && (tn.rp & (1 << i))) tgScreenOutH(tg.chat[i], 0, t, kb, true);
+  addLog("Telegram: daily summary queued");
 }
 
 const char TG_HELP[] =
@@ -1391,6 +1524,7 @@ const char TG_HELP[] =
   "/status — unit, temperatures, ByPass cond, split ACs\n"
   "/on, /off — switch the unit\n"
   "/speed 5 or /speed 5 4 — fan speed (supply, exhaust), levels 0–10\n"
+  "/boost, /away — high speed for a while / low speed until stopped; /stop goes back\n"
   "/bypass — ByPass cond (free cooling by bypass)\n"
   "/split — split ACs remote\n"
   "/today, /week — energy reports\n\n"
@@ -1403,14 +1537,21 @@ void tgPendInit(int k, int i) {
   if (tgPend[k].st.fan > 5) tgPend[k].st.fan = 0;
 }
 
+String tgPrRow() {   // Boost / Away buttons, or Stop while one runs
+  if (prs.m) return tgB(String("⏹ Stop ") + prName(prs.m) + " and go back", "px");
+  return tgB("🚀 Boost " + String(pr.bm) + " min", "pb") + "," + tgB("🏖 Away", "pa");
+}
+
 // Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "td", "wk", "help") as a new message (msgId 0) or in place
 void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
   String t, kb, back = tgB("« Menu", "m");
+  bool html = scr == "td" || scr == "wk";
   if (scr == "st") {
     t = tgStatusTxt();
     kbRow(kb, tgB("On", "on") + "," + tgB("Off", "off"));
     kbRow(kb, tgB("Supply −", "s-") + "," + tgB("Supply +", "s+"));
     kbRow(kb, tgB("Exhaust −", "e-") + "," + tgB("Exhaust +", "e+"));
+    kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
     kbRow(kb, tgB("🔄 Refresh", "st") + "," + back);
   } else if (scr == "b") {
@@ -1489,13 +1630,15 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     if (regOk[R_POWER]) t += unitOn() ? " · 🟢 on" : " · ⚪ off";
     else if (!linkOk) t += " · ⚠️ no link";
     t += "\nRoom " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
+    if (prs.m) t += String("\n") + (prs.m == 1 ? "🚀 Boost · " + tgDur(prLeft()) + " left" : String("🏖 Away"));
     kbRow(kb, tgB("📋 Status", "st"));
+    kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
     kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
     kbRow(kb, tgB("❓ Help", "help"));
   }
-  if (note.length()) t = note + "\n\n" + t;
-  tgScreenOut(chat, msgId, utf8Cut(t, 4000), kb);
+  if (note.length()) t = (html ? hEsc(note) : note) + "\n\n" + t;
+  tgScreenOutH(chat, msgId, utf8Cut(t, 4000), kb, html);
 }
 
 // ---- actions (buttons and commands). They return a short result for the button toast or the reply ("" = nothing to say).
@@ -1511,6 +1654,19 @@ String tgSpeed(int s, int e, const String &src) {
   if (s == supLvl() && e == exhLvl()) return "Already at supply " + String(s) + " / exhaust " + String(e);
   if (!ctlSpeeds(s, e, src.c_str())) return "Failed: " + mbLastErr;
   return "Speed: supply " + String(s) + " / exhaust " + String(e);
+}
+
+String tgPreset(int m, const String &src) {   // m 1 boost, 2 away, 0 stop
+  if (!m) {
+    if (!prs.m) return "No Boost or Away running";
+    if (!linkOk) return "No link to the unit";
+    int was = prs.m;
+    prEnd(true, src.c_str());
+    return String(prName(was)) + " stopped, back to " + (prs.pOn ? "ON" : "OFF");
+  }
+  String e = prStart(m, src.c_str());
+  if (e.length()) return "Failed: " + e;
+  return m == 1 ? "Boost for " + tgDur(pr.bm * 60UL) : String("Away: low speed until stopped");
 }
 
 String tgBypass(const String &d, const String &src) {   // d = "on", "off", "t+", ... "f+", "u-", "x"
@@ -1577,6 +1733,7 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
     return;
   }
   if (d == "on" || d == "off") { toast = tgPower(d == "on", src); scr = "st"; }
+  else if (d == "pb" || d == "pa" || d == "px") { toast = tgPreset(d == "pb" ? 1 : d == "pa" ? 2 : 0, src); scr = "st"; }
   else if (d.length() == 2 && (d[0] == 's' || d[0] == 'e') && (d[1] == '+' || d[1] == '-')) {
     int s = supLvl() >= 0 ? supLvl() : des.sup, e = exhLvl() >= 0 ? exhLvl() : des.exh, st = d[1] == '+' ? 1 : -1;
     if (d[0] == 's') s += st; else e += st;
@@ -1619,6 +1776,9 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
       tgShow(k, chat, 0, "st", "Use /speed 5 (both fans) or /speed 5 4 (supply, exhaust), levels 0–10.");
     else tgShow(k, chat, 0, "st", tgSpeed(s, e < 0 ? s : e, src));
   }
+  else if (cmd == "/boost") tgShow(k, chat, 0, "st", tgPreset(1, src));
+  else if (cmd == "/away") tgShow(k, chat, 0, "st", tgPreset(2, src));
+  else if (cmd == "/stop") tgShow(k, chat, 0, "st", tgPreset(0, src));
   else if (cmd == "/bypass") tgShow(k, chat, 0, "b", "");
   else if (cmd == "/split") tgShow(k, chat, 0, "sp", "");
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
@@ -1794,6 +1954,7 @@ void tnPoll() {
 
 void tnTick() {
   uint32_t now = millis();
+  tgRepTick();
   if (tnBootDue && tnReady() && (timeValid() || now > 90000)) {   // wait for NTP so the line has the right time
     tnBootDue = false;
     if (tg.evBoot) tnLine(String("🔄 Controller restarted: ") + resetReason() + " · firmware " + __DATE__ + " " + __TIME__);
@@ -2128,7 +2289,7 @@ void onPoll(bool ok) {
     if (hadFailure) { hadFailure = false; restorePending = true; restoreAtMs = millis() + cfg.restoreDelay * 1000UL; }
     energySample();
     adoptState();
-    if (!restorePending && cfg.rulesOn) evalRules();
+    if (!restorePending && cfg.rulesOn && !prs.m) evalRules();   // rules pause during Boost / Away
   } else {
     failStreak++;
     hadFailure = true;
@@ -2233,7 +2394,10 @@ void handleState() {
   j += "},\"ac\":{\"on\":"; j += ac.on; j += ",\"st\":"; j += acSt;
   j += ",\"why\":\""; j += jsonEsc(acWhy); j += "\",\"relay\":"; j += relayState[AC_RELAY] ? 1 : 0;
   j += ",\"ago\":"; j += (long)((millis() - acSinceMs) / 1000);
-  j += "}}";
+  j += "},\"pr\":{\"m\":"; j += prs.m; j += ",\"s\":"; j += prs.m == 1 ? pr.bs : pr.as; j += ",\"e\":"; j += prs.m == 1 ? pr.be : pr.ae;
+  j += ",\"left\":"; j += prs.m == 1 ? (long)prLeft() : -1L;
+  j += ",\"prev\":{\"on\":"; j += prs.pOn; j += ",\"s\":"; j += prs.pS; j += ",\"e\":"; j += prs.pE;
+  j += "}}}";
   sendJson(j);
 }
 
@@ -2252,12 +2416,14 @@ void handleLog() {
 // ============================================================ web: control
 // Manual power / speed change (web and Telegram): a manual OFF makes ByPass cond wait, and the timer revert starts
 bool ctlPower(bool on, const char *src) {
+  prEnd(false, src);
   if (!setPower(on, src)) return false;
   acManOff = !on;
   if (cfg.timerOn) manualMs = millis();
   return true;
 }
 bool ctlSpeeds(int s, int e, const char *src) {
+  prEnd(false, src);
   if (!setSpeeds(s, e, src)) return false;
   if (cfg.timerOn) manualMs = millis();
   return true;
@@ -2384,6 +2550,8 @@ void handleConfigGet() {
   j += "]},\"ac\":{\"on\":"; j += ac.on; j += ",\"tgt\":"; j += ac.tgt; j += ",\"d\":"; j += ac.d;
   j += ",\"hyst\":"; j += ac.hyst; j += ",\"hold\":"; j += ac.hold; j += ",\"hrs\":"; j += ac.hrs;
   j += ",\"from\":"; j += ac.from; j += ",\"to\":"; j += ac.to;
+  j += "},\"pr\":{\"bs\":"; j += pr.bs; j += ",\"be\":"; j += pr.be; j += ",\"bm\":"; j += pr.bm;
+  j += ",\"as\":"; j += pr.as; j += ",\"ae\":"; j += pr.ae;
   j += "},\"tg\":{\"on\":"; j += tg.on; j += ",\"tok\":\""; j += jsonEsc(tgMasked()); j += "\",\"poll\":"; j += tg.poll;
   j += ",\"chats\":[";
   bool first = true;
@@ -2488,6 +2656,17 @@ void handleConfigSet() {
     a.from = num("from", 0, 1439, 1320); a.to = num("to", 0, 1439, 480);
     String e = acApply(a, "Web");
     if (e.length()) { sendErr(e); return; }
+    sendOk();
+    return;
+  } else if (sec == "pr") {   // own key, not in cfg
+    auto num = [](const char *k, int lo, int hi, int def) {
+      String v = server.arg(k); v.trim();
+      return v.length() ? constrain((int)lroundf(v.toFloat()), lo, hi) : def;
+    };
+    pr.bs = num("bs", 1, 10, 10); pr.be = num("be", 1, 10, 10); pr.bm = num("bm", 5, 240, 30);
+    pr.as = num("as", 1, 10, 2); pr.ae = num("ae", 1, 10, 2);
+    savePr();
+    addLog("Web: Boost S%d / E%d for %d min, Away S%d / E%d saved", pr.bs, pr.be, pr.bm, pr.as, pr.ae);
     sendOk();
     return;
   } else if (sec == "tg") {   // own key, not in cfg
@@ -3064,6 +3243,13 @@ void setup() {
   server.on("/api/config", HTTP_GET, handleConfigGet);
   server.on("/api/config", HTTP_POST, handleConfigSet);
   server.on("/api/power", HTTP_POST, handlePower);
+  server.on("/api/preset", HTTP_POST, [] {
+    String m = server.arg("m"), e;
+    if (m == "stop") { if (!prs.m) { sendErr("no mode is running"); return; } prEnd(true, "Web"); }
+    else if (m == "boost" || m == "away") e = prStart(m == "boost" ? 1 : 2, "Web");
+    else e = "unknown mode";
+    if (e.length()) sendErr(e); else { pollNow = true; sendOk(); }
+  });
   server.on("/api/speed", HTTP_POST, handleSpeed);
   server.on("/api/write", HTTP_POST, handleWrite);
   server.on("/api/addr", HTTP_POST, handleAddr);
@@ -3102,6 +3288,7 @@ void loop() {
     tnPoll();
   }
   restoreTick();
+  prTick();
   minuteTick();
   scanTick();
   splTick();
