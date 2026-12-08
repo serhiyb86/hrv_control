@@ -17,7 +17,7 @@ Hardware: HKL-EA8 board (ESP32 + LAN8720 Ethernet + PCF8574 relay expander at 0x
 
 ## Build
 
-Requires Arduino-ESP32 core **3.x or 4.0** (4.0.0 is installed here), the `PCF8574 library` (Renzo Mischianti — the `PCF8574(addr, sda, scl)` constructor and `bool begin()` come from it) and **IRremoteESP8266** (2.9.0; `arduino-cli lib install IRremoteESP8266`). The IR library takes about 270 KB. `partitions.csv` (sketch folder, picked up by the core) gives one 2.5 MB app instead of two 1.25 MB OTA slots; nvs and LittleFS keep their offsets, so don't move them. The board definition still caps the size at 1.25 MB, so compile with `--build-property upload.maximum_size=2621440` (the sketch is ~1.29 MB with TLS). There are no tests and no linter; "compiles cleanly" is the only automated check.
+Requires Arduino-ESP32 core **3.x or 4.0** (4.0.0 is installed here), the `PCF8574 library` (Renzo Mischianti — the `PCF8574(addr, sda, scl)` constructor and `bool begin()` come from it) and **IRremoteESP8266** (2.9.0; `arduino-cli lib install IRremoteESP8266`). The IR library takes about 270 KB. `partitions.csv` (sketch folder, picked up by the core) gives one 2.5 MB app instead of two 1.25 MB OTA slots; nvs and LittleFS keep their offsets, so don't move them. The board definition still caps the size at 1.25 MB, so compile with `--build-property upload.maximum_size=2621440` (the sketch is ~1.35 MB), or once per computer add `boards.local.txt` next to the core's `boards.txt` (see README). There are no tests and no linter; "compiles cleanly" is the only automated check.
 
 ```bash
 arduino-cli compile --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .

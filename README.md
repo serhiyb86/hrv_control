@@ -7,7 +7,35 @@ In Arduino IDE: NodeMCU-32S
 https://github.com/hankerila-MA/HKL-EA8
 
 # Build and flash
-Requires [Arduino CLI](https://arduino.github.io/arduino-cli/) (`winget install ArduinoSA.CLI`), the ESP32 core, the PCF8574 library and IRremoteESP8266 (split ACs over IR):
+The sketch needs the ESP32 core (Arduino-ESP32 3.x or 4.0), the **PCF8574 library** (Renzo Mischianti) and **IRremoteESP8266** (split ACs over IR).
+
+`partitions.csv` in the sketch folder replaces the core's partition table: one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used). Settings (NVS) and LittleFS keep their place, so history and recorded IR commands survive the switch. The board definition still says 1.25 MB, and the sketch is bigger (~1.35 MB), so the size limit has to be raised: once per computer with `boards.local.txt` (below), or with `--build-property` on each CLI compile.
+
+## Raise the size limit (once per computer)
+Create `boards.local.txt` next to the ESP32 core's `boards.txt`, in `%LOCALAPPDATA%\Arduino15\packages\esp32\hardware\esp32\<version>\`, with this line:
+
+```
+nodemcu-32s.upload.maximum_size=2621440
+```
+
+Install the ESP32 core first (see below), then run this in **PowerShell**; it writes the file into every installed core version:
+
+```powershell
+Get-ChildItem "$env:LOCALAPPDATA\Arduino15\packages\esp32\hardware\esp32" -Directory | ForEach-Object { Set-Content "$($_.FullName)\boards.local.txt" "nodemcu-32s.upload.maximum_size=2621440" }
+```
+
+Restart the Arduino IDE afterwards. A core update installs into a new version folder: run the command again. Only use this with sketches that bring their own `partitions.csv`; with the default partitions a 2.5 MB sketch does not fit.
+
+## Arduino IDE
+1. **File → Preferences → Additional boards manager URLs:** `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
+2. **Tools → Board → Boards Manager:** install **esp32** by Espressif Systems.
+3. **Tools → Manage Libraries:** install **PCF8574 library** (by Renzo Mischianti) and **IRremoteESP8266**.
+4. Raise the size limit (above) and restart the IDE.
+5. Open `hrv_control.ino`. **Tools → Board → esp32 → NodeMCU-32S**, **Tools → Port:** the board's COM port.
+6. **Upload.** The serial log is in **Tools → Serial Monitor** at 115200 baud.
+
+## Arduino CLI
+Install it on Windows with `winget install ArduinoSA.CLI` (then open a new terminal), or download the zip from the [releases page](https://github.com/arduino/arduino-cli/releases), unpack `arduino-cli.exe` and add its folder to `PATH`. Check with `arduino-cli version`. The CLI uses the same cores and libraries as the Arduino IDE, so on a computer that already builds the sketch in the IDE the setup below can be skipped.
 
 ```bash
 arduino-cli config init
@@ -18,15 +46,16 @@ arduino-cli lib install "PCF8574 library"
 arduino-cli lib install IRremoteESP8266
 ```
 
-Compile, flash over USB (replace `COMx` with the board's port, see `arduino-cli board list`) and open the serial log:
+Plug the board in over USB, find its port, then compile, flash (replace `COMx`) and open the serial log. Run them in the sketch folder:
 
 ```bash
+arduino-cli board list
 arduino-cli compile --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .
 arduino-cli upload  --fqbn esp32:esp32:nodemcu-32s -p COMx .
 arduino-cli monitor -p COMx -c baudrate=115200
 ```
 
-`partitions.csv` in the sketch folder replaces the core's partition table: one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used). Settings (NVS) and LittleFS keep their place, so history and recorded IR commands survive the switch. The board definition still says 1.25 MB, hence `--build-property upload.maximum_size=2621440`.
+With `boards.local.txt` in place, `--build-property ...` can be left out. Close the IDE's Serial Monitor before uploading from the CLI (and the other way round): only one program can hold the COM port.
 
 # Telegram bot
 1. In Telegram, talk to BotFather, send `/newbot` and copy the token.
