@@ -1,8 +1,14 @@
 # Heat pump WPM over Modbus RTU (issue #10)
 
 Unit: Buderus WPS140L with a Dimplex WPM heat pump manager on Carel **pCO2** (`PCO2KW0BM0`), program **WPM_H_H46**.
-Sources: Dimplex wiki "Modbus RTU connection (EN)" (page 2900787230) and "Modbus RTU Anbindung" (2862481429, with its
-"Systemstatus" sub-pages). Only the **software H** addresses are copied here; the J/L/M addresses are different.
+Sources (Dimplex wiki; only the **software H** addresses are copied here, the J/L/M addresses are different):
+- Modbus RTU connection (EN), the full data point list with an H column:
+  https://dimplex.atlassian.net/wiki/spaces/DW/pages/2900787230/Modbus+RTU+connection+EN
+- Modbus RTU Anbindung (DE), card, wiring, menu paths per software version:
+  https://dimplex.atlassian.net/wiki/spaces/DW/pages/2862481429/Modbus+RTU+Anbindung
+- Statusmeldungen (DE), sibling pages Sperrmeldungen / Störmeldungen / Sensorfehler under "Systemstatus":
+  https://dimplex.atlassian.net/wiki/spaces/DW/pages/3440443860/Modbus+RTU+-+Statusmeldungen
+- Page text via REST without a browser: `https://dimplex.atlassian.net/wiki/rest/api/content/<id>?expand=body.view`
 
 ## Hardware
 
@@ -110,8 +116,9 @@ One FC01 read 56–99 (44 coils) covers inputs and outputs.
 | 20 | 2nd HG mixer hysteresis | 0.5–2.0 K |
 | 37 | 2nd HG mixer runtime | 30–85 min |
 
-There is **no on/off register**. "Off" for heating = mode 0 (summer; hot water still runs). A full stop needs a board relay on
-the WPM's utility lock or external lock input (the coils 56 / 63 only show the state).
+There is **no on/off register**. Heating off = mode 0 (summer; hot water still runs). Hot water off = the hot water block
+below. A full stop needs a board relay on the WPM's utility lock or external lock input (the coils 56 / 63 only show the
+state).
 
 2nd/3rd heating circuit (same numbers on H/J/L/M): write 2 or 3 to **209**, then 211 curve end point, 212 fixed value,
 213 parallel shift (0–38), 214 mixer runtime, 215 maximum temperature (per the table), 216 cooling room setpoint.
@@ -124,6 +131,13 @@ Write the function to **192**, then read/write 193–208:
 - 201–207 Sunday…Saturday: 0 yes, 1 no, 2 time 1 only, 3 time 2 only (disinfection: 0 yes, 1 no).
 - 208 lowering/raising value 0–19 K (disinfection: temperature 60–85 °C).
 - Coils 125 / 126: time 1 / time 2 active (R).
+
+### Stop hot water (DHW) = hot water block for the whole day
+There is no DHW on/off register. Stop: save 193–207 for function 7, then write `192 = 7`, `193 = 0`, `194 = 0`, `195 = 23`,
+`196 = 59`, `201…207 = 2` (time 1 every day). Check: coil 125 = 1, display shows the hot water lock. Resume: `192 = 7`, write
+the saved 193–207 back (or `201…207 = 1` = no block). Independent of the operating mode (134).
+To verify at commissioning: the meaning of day value 0 ("yes", probably time 1 and 2) and whether hot water can start in
+the 23:59–00:00 gap (if so, time 2 = 23:59–00:00 with day value 0).
 
 ### Clock (R/W)
 155 hour, 156 minute, 157 month, 158 weekday (1 = Monday … 7 = Sunday), 159 day, 160 year (0–99). After writing a value,
