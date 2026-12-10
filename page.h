@@ -73,7 +73,7 @@ input[type=number]{width:80px}
 .bar>div{height:100%;background:var(--acc)}
 .bypass-vis{font-size:12px;color:var(--mut);margin-top:4px}
 /* ---- energy charts ---- */
-#energy,#hp{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
+#energy,#dbg{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
  --series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#eda100}
 .ev-seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden}
 .ev-seg button{border:0;background:#fff;padding:6px 12px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
@@ -100,10 +100,20 @@ input[type=number]{width:80px}
 .ev-tip .r{display:flex;align-items:center;gap:6px;margin:2px 0;color:var(--text-secondary)}
 .ev-tip .r b{color:var(--text-primary);margin-left:auto;padding-left:10px}
 .ev-tip .r i{display:inline-block;width:12px;height:2px}
-/* ---- heat pump ---- */
-#hp .temps{grid-template-columns:repeat(3,1fr);margin-bottom:12px}
-@media(max-width:700px){#hp .temps{grid-template-columns:1fr 1fr}}
-.big.on{color:var(--acc)}.big.alarm{color:var(--err)}
+/* ---- debug inputs ---- */
+#dbgCards{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;margin-bottom:12px}
+#dbgCards .lbl{align-items:center;gap:6px}
+#dbgCards .lbl>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:var(--ink)}
+.ib{border:0;background:none;cursor:pointer;color:var(--mut);font-size:15px;padding:0 3px;line-height:1}
+.ib:hover{color:var(--ink)}
+.t.add{border-style:dashed;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--acc);font-weight:600;font-size:14px;min-height:98px;font-family:inherit}
+.t.add:disabled{color:var(--mut);cursor:default}
+.dbg-leg span{cursor:pointer;user-select:none}
+.dbg-leg span.off{opacity:.4;text-decoration:line-through}
+.errtxt{color:var(--err)}
+.big.on{color:var(--acc)}
+.stobar{height:10px;background:#eef1f4;border-radius:5px;overflow:hidden;display:flex;margin:6px 0 8px}
+.stobar>div{height:100%}
 /* ---- split ACs (IR) ---- */
 .seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden;flex-wrap:wrap}
 .seg button{border:0;background:#fff;padding:6px 10px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
@@ -136,6 +146,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <button data-t="energy">Energy</button>
   <button data-t="hp">Heat pump</button>
   <button data-t="tg">Telegram</button>
+  <button data-t="dbg">Debug</button>
   <button data-t="adv">Advanced / Modbus</button>
   <button data-t="manual">Manual</button>
 </nav>
@@ -411,52 +422,44 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
 <!-- ================= HEAT PUMP ================= -->
 <section class="tab" id="hp">
-  <div class="note warn" id="hpHw" style="display:none"></div>
-  <div class="temps">
-    <div class="t"><div class="lbl">X1 · LP <span class="reg">input X1</span></div><div class="big" id="hpX1">--</div><div class="mut" id="hpX1s"></div></div>
-    <div class="t"><div class="lbl">X2 · Compressor <span class="reg">input X2</span></div><div class="big" id="hpX2">--</div><div class="mut" id="hpX2s"></div></div>
-    <div class="t"><div class="lbl">Compressor temp <span class="reg" id="hpChTag">ADC02</span></div><div class="big"><span id="hpT">--</span><span class="unit">°C</span></div><div class="mut" id="hpTs"></div></div>
+  <div class="card">
+    <h3>Heat pump</h3>
+    <div class="note" style="margin:0">Heat pump over Modbus: coming (#10).</div>
+    <div class="mut" style="margin-top:8px">The X1/X2 inputs and the compressor NTC moved to the <a href="#" onclick="show('dbg');return false">Debug</a> tab, with their history.</div>
   </div>
+</section>
+
+<!-- ================= DEBUG ================= -->
+<section class="tab" id="dbg">
+  <div class="note warn" id="dbgHw" style="display:none"></div>
+  <div id="dbgCards"></div>
   <div class="row" style="justify-content:space-between">
-    <div class="ev-seg" id="hpRange">
+    <div class="ev-seg" id="dbgRange">
       <button data-r="today" class="on">Today</button><button data-r="yday">Yesterday</button>
       <button data-r="week">Week</button><button data-r="month">Month</button>
     </div>
-    <span class="mut" id="hpSub"></span>
+    <div class="row" style="margin:0">
+      <span class="mut" id="dbgStore"></span>
+      <button class="btn dng" onclick="dbgClear()">Clear debug history</button>
+    </div>
   </div>
-  <div class="note warn" id="hpMsg" style="display:none"></div>
-  <div class="ev-tiles" id="hpTiles"></div>
+  <div class="note warn" id="dbgMsg" style="display:none"></div>
   <div class="card">
-    <h3>Compressor temperature and inputs</h3>
-    <div class="ev-legend" id="hpLeg"></div>
-    <div class="ev-chart" id="hpChart"></div>
+    <h3>Inputs and temperatures <span class="mut" style="text-transform:none;letter-spacing:0" id="dbgSub"></span></h3>
+    <div class="ev-legend dbg-leg" id="dbgLeg"></div>
+    <div class="ev-chart" id="dbgChart"></div>
   </div>
-  <div class="grid" style="margin-top:12px">
-    <div class="card">
-      <h3>Input changes <span class="mut" style="text-transform:none;letter-spacing:0" id="hpEvSub"></span></h3>
-      <div id="hpEv" style="max-height:340px;overflow:auto"></div>
-    </div>
-    <div class="card">
-      <h3>Inputs and sensor</h3>
-      <table>
-        <tr><td>X1 · LP</td><td><label><input type="checkbox" id="hpInv1"> Invert (ON while the contact is open)</label></td></tr>
-        <tr><td>X2 · Compressor</td><td><label><input type="checkbox" id="hpInv2"> Invert (ON while the contact is open)</label></td></tr>
-        <tr><td>Sensor input</td><td><select id="hpCh" onchange="hpChChange()"><option value="3">ADC02 (4–20 mA input)</option><option value="2">ADC01 (0–5 V input)</option></select></td></tr>
-        <tr><td>NTC supply</td><td><input type="number" id="hpVs" step="0.01" min="1" max="6"> V <span class="mut">5V terminal</span></td></tr>
-        <tr><td>Resistor from the input to GND</td><td><input type="number" id="hpRl" min="10" onchange="hpChUi()"> Ω</td></tr>
-        <tr><td>NTC resistance at 25 °C</td><td><input type="number" id="hpR25" min="100"> Ω</td></tr>
-        <tr><td>NTC Beta</td><td><input type="number" id="hpBeta" min="1000" max="10000"> K</td></tr>
-        <tr><td>Correction</td><td><input type="number" id="hpOfs" step="0.1" min="-20" max="20"> °C</td></tr>
-      </table>
-      <div class="row"><button class="btn pri" onclick="saveHp()">Save</button> <span class="mut" id="hpLiveCal"></span></div>
-      <div class="mut" style="margin-top:6px">Wiring: NTC between the 5V terminal and the sensor input. The input has a resistor to GND
-        (ADC02 has 200 Ω on the board, it is the 4–20 mA input; on ADC01 add your own, e.g. 10 kΩ), so the two make a divider:
-        R<sub>NTC</sub> = R × (supply − V) / V, then °C from Beta. Read by the ADS1115 (I2C 0x48) every 2 s.
-        X1 and X2 are the optocoupler inputs (I2C 0x26), checked every 100 ms; ON = contact closed unless inverted.</div>
-      <div class="note warn" id="hpHeat">With 200 Ω to GND the NTC carries up to about 4 mA when the compressor is hot (≈ 15 mW),
-        which warms the NTC itself by a few °C. For accurate readings use ADC01 with a 10 kΩ resistor to GND.</div>
-    </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Statistics <span class="mut" style="text-transform:none;letter-spacing:0" id="dbgStSub"></span></h3>
+    <div id="dbgStats"></div>
   </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Input changes <span class="mut" style="text-transform:none;letter-spacing:0" id="dbgEvSub"></span></h3>
+    <div id="dbgEv" style="max-height:340px;overflow:auto"></div>
+  </div>
+  <div class="mut" style="margin-top:8px">X1–X8 are the optocoupler inputs (input expander, I2C 0x26), checked every 100 ms. The NTCs are read by the ADS1115 (I2C 0x48),
+    each one every 2 s. History is kept per input (minutes 8 days, hours 3 months, changes 1 month), so renaming or adding an input again keeps it.
+    It is recorded whenever the controller knows the time, whether the HRV is on or not.</div>
 </section>
 
 <!-- ================= TELEGRAM ================= -->
@@ -574,6 +577,13 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <table id="regTbl"></table>
   </div>
   <div class="card" style="margin-top:12px">
+    <h3>Storage <button class="btn" onclick="loadStorageTbl()">Refresh</button></h3>
+    <div id="stoTbl"></div>
+    <div class="mut" style="margin-top:6px">Checked every hour: files older than the time kept are deleted. With less than 80 KB free the oldest files go first
+      (never today's): Debug minutes, HRV minutes, Debug changes, Debug hours, HRV hours. Day records and IR commands are never deleted.
+      Below 16 KB free nothing more is written.</div>
+  </div>
+  <div class="card" style="margin-top:12px">
     <h3>Log <button class="btn" onclick="loadLog()">Refresh</button></h3>
     <div id="log"></div>
   </div>
@@ -640,6 +650,25 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <div id="scBody"></div>
   <div class="row" id="scBtns" style="margin-top:12px"></div>
 </div></div>
+<div class="modal" id="dbgDlg"><div class="dlg">
+  <h3 id="ddTitle">Add channel</h3>
+  <table>
+    <tr><td>Input</td><td><select id="ddSrc" onchange="ddSrcChange()"></select></td></tr>
+    <tr><td>Name</td><td><input type="text" id="ddName" maxlength="15" style="width:100%" placeholder="e.g. Compressor"></td></tr>
+    <tr class="ddX"><td>Invert</td><td><label><input type="checkbox" id="ddInv"> ON while the contact is open</label></td></tr>
+    <tr class="ddA"><td>NTC supply</td><td><input type="number" id="ddVs" step="0.01" min="1" max="6"> V <span class="mut">5V terminal</span></td></tr>
+    <tr class="ddA"><td>Resistor input → GND</td><td><input type="number" id="ddRl" min="10" oninput="ddUi()"> Ω</td></tr>
+    <tr class="ddA"><td>NTC at 25 °C</td><td><input type="number" id="ddR25" min="100"> Ω</td></tr>
+    <tr class="ddA"><td>NTC Beta</td><td><input type="number" id="ddBeta" min="1000" max="10000"> K</td></tr>
+    <tr class="ddA"><td>Correction</td><td><input type="number" id="ddOfs" step="0.1" min="-20" max="20"> °C</td></tr>
+  </table>
+  <div class="mut ddA" id="ddLive" style="margin-top:6px"></div>
+  <div class="mut" id="ddHelp" style="margin-top:6px"></div>
+  <div class="note warn" id="ddHeat">With 200 Ω to GND the NTC carries up to about 4 mA when it is hot (≈ 15 mW), which warms the NTC itself
+    by a few °C. For accurate readings use ADC01 with a 10 kΩ resistor to GND.</div>
+  <div class="row" style="margin-top:12px"><button class="btn pri" onclick="ddSave()">Save</button> <button class="btn" onclick="ddClose()">Cancel</button>
+    <span style="flex:1"></span><button class="btn dng" id="ddDel" onclick="dbgDel(DD.src)">Delete</button></div>
+</div></div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -686,10 +715,10 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t==t));
  if(t=='settings')renderSettings();
  if(t=='energy')loadEnergy();
- if(t=='hp')loadHp();
+ if(t=='dbg')loadDbg();
  if(t=='splits')loadSplits();
  if(t=='tg')loadTg();
- if(t=='adv'){renderRegs();loadLog()}}
+ if(t=='adv'){renderRegs();loadLog();loadStorageTbl()}}
 $('nav').onclick=e=>{if(e.target.dataset.t)show(e.target.dataset.t)};
 
 // ---------- polling ----------
@@ -1014,7 +1043,7 @@ async function loadConfig(){
   $('timerOn').checked=!!c.tmr.on;$('rev').value=c.tmr.rev;TIMER=c.tmr.d.map(d=>d.map(p=>p.slice()));renderTimer();
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
-  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);fillHp(c.hp);loadSplits();
+  $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits();
   $('prBs').value=c.pr.bs;$('prBe').value=c.pr.be;$('prBm').value=c.pr.bm;$('prAs').value=c.pr.as;$('prAe').value=c.pr.ae}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
@@ -1154,10 +1183,28 @@ async function loadEnergy(){
   if(!d.temp){$('evMsg').style.display='block';$('evMsg').textContent='History not available: '+(d.err||'error')+
     '. Data is recorded only while the controller knows the time (NTP) and reads the unit.';EV.data=null;renderEnergy();loadStorage();return}
   $('evMsg').style.display='none';EV.data=d;renderEnergy();loadStorage()}
+// /api/storage: fs[] = {name, total, used, low, stop, dirs: [path, what, bytes, files, days kept], guard: [s ago, text] | null}
+const kb=b=>b<1024*1024?Math.round(b/1024)+' KB':(b/1048576).toFixed(2)+' MB';
+const stoSum=(s,pre)=>{const f=s.fs.find(x=>x.name=='main');return f?f.dirs.filter(d=>pre.includes(d[0])).reduce((a,d)=>a+d[2],0):0};
 async function loadStorage(){const s=await get('/api/storage');if(!s.ok){$('evStore').textContent='';return}
-  const kb=b=>b<1024*1024?Math.round(b/1024)+' KB':(b/1048576).toFixed(2)+' MB';
-  const hist=s.min.bytes+s.hour.bytes+s.day.bytes;
-  $('evStore').textContent=`History ${kb(hist)} · flash ${kb(s.used)} of ${kb(s.total)} used`}
+  const f=s.fs.find(x=>x.name=='main');
+  $('evStore').textContent=`History ${kb(stoSum(s,['/m','/h','/d']))} · flash ${kb(f.used)} of ${kb(f.total)} used`}
+const STO_COL={'/m':'#2a78d6','/h':'#2a78d6','/d':'#2a78d6','/dbm':'#eb6834','/dbh':'#eb6834','/dbe':'#eb6834',
+  '/ir':'#1baf7a','/wm':'#eda100','/wh':'#eda100','/we':'#eda100'};
+const keepTxt=d=>!d?'always':d%365==0&&d>=730?d/365+' years':d>=60?Math.round(d/30.4)+' months':d+' days';
+async function loadStorageTbl(){const s=await get('/api/storage');if(!s.ok){$('stoTbl').textContent='Not available: '+(s.err||'error');return}
+  let h='';
+  for(const f of s.fs){const free=f.total-f.used,other=f.used-f.dirs.reduce((a,d)=>a+d[2],0),low=free<f.low;
+    h+=`<div class="row" style="justify-content:space-between;margin-top:${h?14:0}px"><b>${f.name=='main'?'Main flash':esc(f.name.toUpperCase())+' flash'}</b>`+
+      `<span class="mut">${kb(f.used)} of ${kb(f.total)} used · ${kb(free)} free ${low?flag(free<f.stop?'writing stopped':'low space','err'):''}</span></div>`;
+    h+='<div class="stobar">'+f.dirs.map(d=>`<div title="${esc(d[1])}: ${kb(d[2])}" style="width:${100*d[2]/f.total}%;background:${STO_COL[d[0]]||'var(--mut)'};border-right:1px solid #fff"></div>`).join('')+
+      `<div title="Settings and file system: ${kb(other)}" style="width:${100*Math.max(0,other)/f.total}%;background:#b9c2ca"></div></div>`;
+    h+='<table><tr><th>Folder</th><th>Contents</th><th>Files</th><th>Size</th><th>Kept</th></tr>';
+    for(const d of f.dirs)h+=`<tr><td style="font-family:monospace"><span class="ev-key" style="background:${STO_COL[d[0]]||'var(--mut)'}"></span> ${esc(d[0])}</td>`+
+      `<td>${esc(d[1])}</td><td>${d[3]}</td><td>${kb(d[2])}</td><td>${keepTxt(d[4])}</td></tr>`;
+    h+=`<tr><td class="mut" colspan="3">Settings, file system overhead</td><td>${kb(Math.max(0,other))}</td><td></td></tr></table>`;
+    if(f.guard)h+=`<div class="mut" style="margin-top:4px">Storage check ${dur(f.guard[0])} ago: ${esc(f.guard[1])}</div>`}
+  $('stoTbl').innerHTML=h}
 async function clearHistory(){
   if(!confirm('Delete all temperature and energy history on the controller? This cannot be undone.'))return;
   if(done(await call('/api/history/clear'),'History cleared'))loadEnergy()}
@@ -1206,112 +1253,170 @@ async function saveEnergy(){const fl=[0],fw=[0];for(let i=1;i<=10;i++){fl.push(+
 setInterval(()=>{if(TAB=='energy'&&!document.hidden)loadEnergy()},60000);
 setInterval(()=>{if(TAB=='adv'&&!document.hidden)loadLog()},5000);
 
-// ---------- heat pump ----------
-const HP={range:'today',data:null,live:null};
-const HPC={t:'var(--series-2)',c:'var(--series-1)',lp:'var(--err)'};
-const HP_TXT={today:'today',yday:'yesterday',week:'last 7 days',month:'last 30 days'};
-const hpDur=s=>{if(s==null||s<0)return'—';s=Math.round(s/60);return s<60?s+' min':Math.floor(s/60)+' h '+String(s%60).padStart(2,'0')+' min'};
-const hpSec=s=>s<60?s+' s':s<3600?Math.floor(s/60)+' min '+String(s%60).padStart(2,'0')+' s':hpDur(s);
-const hpOhm=o=>o>=1000?(o/1000).toFixed(2)+' kΩ':Math.round(o)+' Ω';
-async function loadHp(){const [l,h]=await Promise.all([get('/api/hp'),get('/api/hp/hist',{range:HP.range})]);
-  if(l&&l.x){HP.live=l;renderHpLive()}
-  HP.data=h&&h.pts?h:null;$('hpMsg').style.display=HP.data?'none':'block';
-  if(!HP.data)$('hpMsg').textContent='History not available: '+(h&&h.err||'error')+'. It is recorded only while the controller knows the time (NTP).';
-  renderHp()}
-async function loadHpLive(){const l=await get('/api/hp');if(l&&l.x){HP.live=l;renderHpLive()}}
-function renderHpLive(){const l=HP.live,w=[];
-  if(!l.hw.in)w.push('the input expander (PCF8574 at 0x26) does not answer, X1/X2 unknown');
+// ---------- debug inputs ----------
+// Channels: src 0..7 = X1..X8 (digital), 8 = ADC01, 9 = ADC02 (NTC). History comes per source; cols tells which sources a point holds.
+const DSRC=['X1','X2','X3','X4','X5','X6','X7','X8','ADC01','ADC02'];
+const DSRC_TXT=[...Array(8)].map((_,i)=>`X${i+1} (digital input)`).concat(['ADC01 (0–5 V input, NTC)','ADC02 (4–20 mA input, NTC)']);
+const DCOL=['#2a78d6','#eb6834','#1baf7a','#eda100','#8e5bd0','#d6457a','#3aa6b9','#7a8a2a','#c0392b','#5b6b7a'];
+const DBG={range:'today',data:null,live:null,hide:new Set(JSON.parse(localStorage.getItem('dbgHide')||'[]'))};
+const DBG_TXT={today:'today',yday:'yesterday',week:'last 7 days',month:'last 30 days'};
+const dCh=()=>DBG.live?DBG.live.ch:[];
+const dColor=src=>DCOL[Math.max(0,dCh().findIndex(c=>c.src==src))%DCOL.length];
+const dName=src=>{const c=dCh().find(c=>c.src==src);return c?c.name:DSRC[src]};
+const dbgDur=s=>{if(s==null||s<0)return'—';s=Math.round(s/60);return s<60?s+' min':Math.floor(s/60)+' h '+String(s%60).padStart(2,'0')+' min'};
+const dbgSec=s=>s<60?s+' s':s<3600?Math.floor(s/60)+' min '+String(s%60).padStart(2,'0')+' s':dbgDur(s);
+const dbgOhm=o=>o>=1000?(o/1000).toFixed(2)+' kΩ':Math.round(o)+' Ω';
+const dbgCut=(t,n)=>t.length>n?t.slice(0,n-1)+'…':t;
+async function loadDbg(){const [l,h]=await Promise.all([get('/api/dbg'),get('/api/dbg/hist',{range:DBG.range})]);
+  if(l&&l.ch){DBG.live=l;renderDbgLive()}
+  DBG.data=h&&h.pts?h:null;$('dbgMsg').style.display=DBG.data?'none':'block';
+  if(!DBG.data)$('dbgMsg').textContent='History not available: '+(h&&h.err||'error')+'. It is recorded only while the controller knows the time (NTP).';
+  renderDbg();loadDbgStore()}
+async function loadDbgLive(){const l=await get('/api/dbg');if(l&&l.ch){DBG.live=l;renderDbgLive()}}
+async function loadDbgStore(){const s=await get('/api/storage');$('dbgStore').textContent=s.ok?'Debug history '+kb(stoSum(s,['/dbm','/dbh','/dbe'])):''}
+function renderDbgLive(){const l=DBG.live,w=[];
+  if(!l.hw.in)w.push('the input expander (PCF8574 at 0x26) does not answer, X1–X8 unknown');
   if(!l.hw.adc)w.push('the ADC (ADS1115 at 0x48) does not answer');
-  $('hpHw').style.display=w.length?'block':'none';$('hpHw').textContent=w.length?'Board: '+w.join('; ')+'.':'';
-  [['hpX1',l.x[0],1,l.since[0]],['hpX2',l.x[1],0,l.since[1]]].forEach(([id,on,alarm,s])=>{const e=$(id);
-    e.textContent=on==null?'--':on?'ON':'OFF';e.className='big'+(on?alarm?' alarm':' on':'');$(id+'s').textContent=on==null?'':'for '+dur(s)});
-  $('hpT').textContent=l.t==null?'--':l.t.toFixed(1);
-  const raw=l.v==null?'':`${l.v.toFixed(3)} V · NTC ${l.ohm==null?'--':hpOhm(l.ohm)}`;
-  $('hpTs').textContent=l.err||raw;
-  $('hpLiveCal').textContent=l.err?l.err:`Now: ${raw} → ${l.t.toFixed(1)} °C`}
-function hpTicks(d){const n=d.pts.length,st=d.step*1000,r=[];
+  $('dbgHw').style.display=w.length?'block':'none';$('dbgHw').textContent=w.length?'Board: '+w.join('; ')+'.':'';
+  const cards=l.ch.map(c=>{const t=evEl('div','t'),key=`<span class="ev-key" style="background:${dColor(c.src)}"></span> `;
+    const head=`<div class="lbl"><span title="${esc(c.name)}">${key}${esc(c.name)}</span><span style="white-space:nowrap"><span class="reg">${DSRC[c.src]}</span>`+
+      `<button class="ib" title="Edit" onclick="ddOpen(${c.src})">✎</button><button class="ib" title="Delete" onclick="dbgDel(${c.src})">×</button></span></div>`;
+    if(c.src<8)t.innerHTML=head+`<div class="big${c.on?' on':''}">${c.on==null?'--':c.on?'ON':'OFF'}</div>`+
+      `<div class="mut">${c.on==null?'unknown':'for '+dur(c.since)}${c.inv?' · inverted':''}</div>`;
+    else t.innerHTML=head+`<div class="big">${c.err||c.t==null?'--':c.t.toFixed(1)}<span class="unit">°C</span></div>`+
+      `<div class="mut${c.err?' errtxt':''}">${c.err?'Sensor '+esc(c.err)+(c.v!=null?` · ${c.v.toFixed(3)} V`:''):`${c.v.toFixed(3)} V · NTC ${dbgOhm(c.ohm)}`}</div>`;
+    return t});
+  const free=DSRC.map((_,i)=>i).filter(i=>!l.ch.some(c=>c.src==i)),add=evEl('button','t add',free.length?'+ Add channel':'All inputs are in use');
+  add.disabled=!free.length;add.onclick=()=>ddOpen(-1);
+  $('dbgCards').replaceChildren(...cards,add);
+  if(DD.src>=0&&$('dbgDlg').classList.contains('on'))ddLive()}
+function dbgTicks(d){const n=d.pts.length,st=d.step*1000,r=[];
   for(let i=0;i<=n;i++){const t=new Date(d.t0*1000+i*st);if(t.getMinutes())continue;const h=t.getHours();
     if(d.step==60){if(h%3==0)r.push({i,l:h==0&&i?'24:00':String(h).padStart(2,'0')+':00'})}
     else if(h==0)r.push({i,l:t.toLocaleString('en-GB',d.range=='week'?{weekday:'short',day:'numeric'}:{day:'numeric',month:'short'})})}
   if(d.range=='month'){const k=Math.ceil(r.length/8);return r.filter((_,j)=>j%k==0)}
   return r}
-function hpSlotTxt(d,i){const t=d.t0*1000+i*d.step*1000,o=(t,x)=>new Date(t).toLocaleString('en-GB',x),hh={hour:'2-digit',minute:'2-digit'};
+function dbgSlotTxt(d,i){const t=d.t0*1000+i*d.step*1000,o=(t,x)=>new Date(t).toLocaleString('en-GB',x),hh={hour:'2-digit',minute:'2-digit'};
   const day=o(t,{weekday:'short',day:'numeric',month:'short'})+', '+o(t,hh);
   return d.step==60?day:day+'–'+o(t+d.step*1000,hh)}
-function hpSt(pct,cnt,word){if(!cnt&&pct==0)return'OFF';if(!cnt&&pct==100)return'ON';
-  return`ON ${pct} %`+(cnt?` · ${cnt} ${word}${cnt>1?'s':''}`:'')}
-function hpChart(el,d){
-  const P=d.pts,n=P.length,W=960,ml=74,mr=16,mt=12,th=190,lh=20,L1=mt+th+22,L2=L1+lh+8,H=L2+lh+26,iw=W-ml-mr,sw=iw/n;
+function dbgSt(pct,cnt){if(!cnt&&pct==0)return'OFF';if(!cnt&&pct==100)return'ON';
+  return`ON ${pct} %`+(cnt?` · ${cnt} start${cnt>1?'s':''}`:'')}
+// channels of the current config that the history has, with their column: values are p[1+2j], p[2+2j]
+const dbgCols=d=>dCh().map(c=>({...c,j:d.cols.indexOf(c.src),color:dColor(c.src)})).filter(c=>c.j>=0);
+function dbgChart(el,d){
+  const P=d.pts,n=P.length,chs=dbgCols(d),vis=chs.filter(c=>!DBG.hide.has(c.src)),A=vis.filter(c=>c.src>=8),D=vis.filter(c=>c.src<8);
+  if(!chs.length){evEmpty(el,'Add a channel to see it here');return}
+  if(!vis.length){evEmpty(el,'All channels are hidden — click one in the legend');return}
   if(!P.some(p=>p)){evEmpty(el,'No data for this period yet');return}
-  const tv=P.map(p=>p&&p[1]!=null?p[1]/10:null),all=tv.filter(v=>v!=null);
+  const W=960,ml=104,mr=16,mt=12,th=A.length?190:0,lh=18,lg=6,L0=mt+th+(th?20:0),bot=L0+D.length*(lh+lg)-(D.length?lg:0),H=bot+26,iw=W-ml-mr,sw=iw/n;
+  const tv=A.map(c=>P.map(p=>p&&p[1+2*c.j]!=null?p[1+2*c.j]/10:null)),all=tv.flat().filter(v=>v!=null);
   const tk=all.length?evTicks(Math.min(...all),Math.max(...all),4):[0,50,100],lo=tk[0],hi=tk[tk.length-1];
   const X=i=>ml+(i+.5)*sw,Y=v=>mt+th-(v-lo)/(hi-lo)*th;
-  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Compressor temperature, LP and compressor inputs, ${HP_TXT[d.range]}">`;
-  for(const v of tk)s+=`<line x1="${ml}" x2="${ml+iw}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${ml-8}" y="${Y(v)+4}" text-anchor="end">${v}°</text>`;
-  for(const k of hpTicks(d)){const x=ml+k.i*sw,a=d.step==60?(k.i==0?'start':k.i==n?'end':'middle'):(k.i>n*.93?'end':'start');
-    s+=`<line x1="${x}" x2="${x}" y1="${mt}" y2="${L2+lh}" stroke="var(--grid)"/><text x="${a=='start'&&d.step>60?x+4:x}" y="${H-6}" text-anchor="${a}">${k.l}</text>`}
-  const lane=(y,idx,color,name)=>{let r=`<text x="${ml-8}" y="${y+lh/2+4}" text-anchor="end">${name}</text>`,i=0;
+  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Debug channels, ${DBG_TXT[d.range]}">`;
+  if(th)for(const v of tk)s+=`<line x1="${ml}" x2="${ml+iw}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${ml-8}" y="${Y(v)+4}" text-anchor="end">${v}°</text>`;
+  for(const k of dbgTicks(d)){const x=ml+k.i*sw,a=d.step==60?(k.i==0?'start':k.i==n?'end':'middle'):(k.i>n*.93?'end':'start');
+    s+=`<line x1="${x}" x2="${x}" y1="${mt}" y2="${bot}" stroke="var(--grid)"/><text x="${a=='start'&&d.step>60?x+4:x}" y="${H-6}" text-anchor="${a}">${k.l}</text>`}
+  D.forEach((c,k)=>{const y=L0+k*(lh+lg),idx=1+2*c.j;let i=0;
+    s+=`<text x="${ml-8}" y="${y+lh/2+4}" text-anchor="end">${esc(dbgCut(c.name,14))}</text>`;
     while(i<n){if(!P[i]){i++;continue}let j=i;while(j+1<n&&P[j+1])j++;   // lane background where there is data
-      r+=`<rect x="${ml+i*sw}" y="${y}" width="${(j-i+1)*sw}" height="${lh}" fill="var(--grid)" opacity=".6"/>`;i=j+1}
+      s+=`<rect x="${ml+i*sw}" y="${y}" width="${(j-i+1)*sw}" height="${lh}" fill="var(--grid)" opacity=".6"/>`;i=j+1}
     i=0;while(i<n){const v=P[i]?P[i][idx]:0;if(!v){i++;continue}let j=i;while(j+1<n&&P[j+1]&&P[j+1][idx]==v)j++;   // ON share, merged runs
-      const h=Math.max(2,lh*v/100);r+=`<rect x="${ml+i*sw}" y="${y+lh-h}" width="${Math.max(1.5,(j-i+1)*sw)}" height="${h}" fill="${color}"/>`;i=j+1}
-    return r};
-  s+=lane(L1,3,HPC.lp,'X1 LP')+lane(L2,4,HPC.c,'X2 Compr');
-  let p='',pen=false;tv.forEach((v,i)=>{if(v==null){pen=false;return}p+=(pen?'L':'M')+X(i).toFixed(1)+','+Y(v).toFixed(1);pen=true});
-  s+=`<path d="${p}" fill="none" stroke="${HPC.t}" stroke-width="2" stroke-linejoin="round"/>`;
+      const h=Math.max(2,lh*v/100);s+=`<rect x="${ml+i*sw}" y="${y+lh-h}" width="${Math.max(1.5,(j-i+1)*sw)}" height="${h}" fill="${c.color}"/>`;i=j+1}});
+  A.forEach((c,k)=>{let p='',pen=false;tv[k].forEach((v,i)=>{if(v==null){pen=false;return}p+=(pen?'L':'M')+X(i).toFixed(1)+','+Y(v).toFixed(1);pen=true});
+    s+=`<path d="${p}" fill="none" stroke="${c.color}" stroke-width="2" stroke-linejoin="round"/>`});
   const nowI=(d.now-d.t0)/d.step;
-  if(nowI>0&&nowI<n)s+=`<line x1="${ml+nowI*sw}" x2="${ml+nowI*sw}" y1="${mt}" y2="${L2+lh}" stroke="var(--text-secondary)" stroke-dasharray="4 4"/>`+
+  if(nowI>0&&nowI<n)s+=`<line x1="${ml+nowI*sw}" x2="${ml+nowI*sw}" y1="${mt}" y2="${bot}" stroke="var(--text-secondary)" stroke-dasharray="4 4"/>`+
     (nowI>n*.95?`<text x="${ml+nowI*sw-4}" y="${mt+10}" text-anchor="end">now</text>`:`<text x="${ml+nowI*sw+4}" y="${mt+10}">now</text>`);
-  s+=`<line class="xh" x1="0" x2="0" y1="${mt}" y2="${L2+lh}" stroke="var(--text-secondary)" visibility="hidden"/>`+
-     `<circle class="dt" r="4" fill="${HPC.t}" stroke="var(--surface-1)" stroke-width="2" visibility="hidden"/>`+
-     `<rect x="${ml}" y="${mt}" width="${iw}" height="${L2+lh-mt}" fill="transparent"/></svg>`;
+  s+=`<line class="xh" x1="0" x2="0" y1="${mt}" y2="${bot}" stroke="var(--text-secondary)" visibility="hidden"/>`+
+     A.map((c,k)=>`<circle class="dt" data-k="${k}" r="4" fill="${c.color}" stroke="var(--surface-1)" stroke-width="2" visibility="hidden"/>`).join('')+
+     `<rect x="${ml}" y="${mt}" width="${iw}" height="${bot-mt}" fill="transparent"/></svg>`;
   el.innerHTML=s;const tip=evEl('div','ev-tip');el.append(tip);
-  const svg=el.querySelector('svg'),xh=svg.querySelector('.xh'),dot=svg.querySelector('.dt');
+  const svg=el.querySelector('svg'),xh=svg.querySelector('.xh'),dots=[...svg.querySelectorAll('.dt')];
   svg.onpointermove=e=>{const r=svg.getBoundingClientRect(),sx=(e.clientX-r.left)*W/r.width,i=Math.max(0,Math.min(n-1,Math.floor((sx-ml)/sw))),x=X(i),q=P[i];
     xh.setAttribute('x1',x);xh.setAttribute('x2',x);xh.setAttribute('visibility','visible');
-    if(tv[i]!=null){dot.setAttribute('cx',x);dot.setAttribute('cy',Y(tv[i]));dot.setAttribute('visibility','visible')}else dot.setAttribute('visibility','hidden');
-    const rows=[evEl('div','h',hpSlotTxt(d,i))];
+    dots.forEach((o,k)=>{const v=tv[k][i];if(v!=null){o.setAttribute('cx',x);o.setAttribute('cy',Y(v));o.setAttribute('visibility','visible')}else o.setAttribute('visibility','hidden')});
+    const rows=[evEl('div','h',dbgSlotTxt(d,i))];
     if(!q)rows.push(evTipRow('transparent','No data','—'));
-    else rows.push(evTipRow(HPC.t,d.step>60?'Temp avg / max':'Compressor temp',q[1]==null?'—':d.step>60?`${(q[1]/10).toFixed(1)} / ${(q[2]/10).toFixed(1)} °C`:(q[1]/10).toFixed(1)+' °C'),
-      evTipRow(HPC.c,'X2 Compressor',hpSt(q[4],q[6],'start')),evTipRow(HPC.lp,'X1 LP',hpSt(q[3],q[5],'trip')));
+    else{for(const c of A){const a=q[1+2*c.j],m=q[2+2*c.j];
+        rows.push(evTipRow(c.color,c.name,a==null?'—':d.step>60?`${(a/10).toFixed(1)} / ${(m/10).toFixed(1)} °C`:(a/10).toFixed(1)+' °C'))}
+      for(const c of D)rows.push(evTipRow(c.color,c.name,dbgSt(q[1+2*c.j],q[2+2*c.j]),1));
+      if(A.length&&d.step>60)rows.push(evEl('div','h','°C: average / max'))}
     tip.replaceChildren(...rows);evPlaceTip(tip,svg,x,W)};
-  svg.onpointerleave=()=>{tip.style.display='none';xh.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden')}}
-function hpStats(P){let rec=0,run=0,starts=0,lp=0,lpT=0,tx=null,tw=0,ww=0;
-  for(const p of P){if(!p)continue;const s=p[0]*60;rec+=s;run+=p[4]/100*s;lpT+=p[3]/100*s;starts+=p[6];lp+=p[5];
-    if(p[2]!=null)tx=tx==null?p[2]/10:Math.max(tx,p[2]/10);if(p[1]!=null&&p[4]>0){tw+=p[1]/10*p[4]*s;ww+=p[4]*s}}
-  return{rec,run,starts,lp,lpT,tx,trun:ww?tw/ww:null}}
-function renderHp(){const d=HP.data;
-  evLegend('hpLeg',[{name:'Compressor temp',color:HPC.t},{name:'X2 Compressor ON',color:HPC.c,box:1},{name:'X1 LP ON',color:HPC.lp,box:1}]);
-  if(!d){$('hpTiles').replaceChildren();evEmpty($('hpChart'),'No data');$('hpEv').replaceChildren();$('hpSub').textContent='';return}
-  $('hpSub').textContent=d.step==60?'1-minute values':d.step==600?'10-minute values (bars = share of time ON)':'hourly values (bars = share of time ON)';
-  const S=hpStats(d.pts);
-  $('hpTiles').replaceChildren(
-    evTile('Compressor starts',S.starts,'',S.rec>=3600?`${(S.starts/(S.rec/3600)).toFixed(1)} per hour`:HP_TXT[d.range],HPC.c),
-    evTile('Compressor run time',hpDur(S.run),'',S.rec?`${Math.round(100*S.run/S.rec)} % of ${hpDur(S.rec)} recorded`:'no data'),
-    evTile('Average run',S.starts?hpDur(S.run/S.starts):'—','','run time ÷ starts'),
-    evTile('LP trips (X1 ON)',S.lp,'',S.lpT?`ON for ${hpDur(S.lpT)} in total`:'never ON',HPC.lp),
-    evTile('Compressor temp max',S.tx==null?'—':S.tx.toFixed(1),'°C',S.trun==null?'':`avg ${S.trun.toFixed(1)} °C while running`,HPC.t));
-  hpChart($('hpChart'),d);renderHpEv(d)}
-function renderHpEv(d){const ev=d.ev||[],nm=['','X1 LP','X2 Compressor'],next={},toNow=d.range!='yday';
-  $('hpEvSub').textContent=ev.length?`${ev.length}${ev.length>=200?' newest':''}, ${HP_TXT[d.range]}`:'';
+  svg.onpointerleave=()=>{tip.style.display='none';xh.setAttribute('visibility','hidden');dots.forEach(o=>o.setAttribute('visibility','hidden'))}}
+function dbgLegend(d){const chs=d?dbgCols(d):dCh().map(c=>({...c,color:dColor(c.src)}));
+  $('dbgLeg').replaceChildren(...chs.map(c=>{const s=evEl('span',DBG.hide.has(c.src)?'off':''),k=evEl('i',c.src<8?'box':'');k.style.background=c.color;
+    s.title=DBG.hide.has(c.src)?'Show':'Hide';s.append(k,document.createTextNode(c.name+(c.src<8?' ON':'')));
+    s.onclick=()=>{DBG.hide.has(c.src)?DBG.hide.delete(c.src):DBG.hide.add(c.src);localStorage.setItem('dbgHide',JSON.stringify([...DBG.hide]));renderDbg()};return s}))}
+function dbgStats(d,c){const P=d.pts,a=1+2*c.j,b=a+1;
+  if(c.src<8){let rec=0,on=0,st=0;const hr={};
+    P.forEach((p,i)=>{if(!p)return;const s=p[0]*60;rec+=s;on+=p[a]/100*s;st+=p[b];const h=Math.floor((d.t0+i*d.step)/3600);hr[h]=(hr[h]||0)+p[b]});
+    return{rec,on,st,mx:Math.max(0,...Object.values(hr))}}
+  let lo=null,hi=null,sum=0,w=0;
+  for(const p of P){if(!p||p[a]==null)continue;const v=p[a]/10,m=p[b]/10;lo=lo==null?v:Math.min(lo,v);hi=hi==null?m:Math.max(hi,m);sum+=v*p[0];w+=p[0]}
+  return{lo,hi,avg:w?sum/w:null}}
+function renderDbgStats(d){const chs=dbgCols(d),D=chs.filter(c=>c.src<8),A=chs.filter(c=>c.src>=8),key=c=>`<span class="ev-key" style="background:${c.color}"></span> `;
+  $('dbgStSub').textContent=DBG_TXT[d.range];let h='';
+  if(D.length){h+='<table><tr><th>Input</th><th>ON</th><th>Run time</th><th>Starts</th><th>Average run</th><th>Max starts / hour</th></tr>';
+    for(const c of D){const s=dbgStats(d,c);
+      h+=`<tr><td>${key(c)}${esc(c.name)} <span class="reg">${DSRC[c.src]}</span></td><td>${s.rec?Math.round(100*s.on/s.rec)+' %':'—'}</td>`+
+        `<td>${s.rec?dbgDur(s.on):'—'}</td><td>${s.rec?s.st:'—'}</td><td>${s.st?dbgDur(s.on/s.st):'—'}</td><td>${s.rec?s.mx:'—'}</td></tr>`}
+    h+='</table>'}
+  if(A.length){h+=`<table${h?' style="margin-top:10px"':''}><tr><th>Sensor</th><th>Min</th><th>Average</th><th>Max</th></tr>`;
+    const f=v=>v==null?'—':v.toFixed(1)+' °C';
+    for(const c of A){const s=dbgStats(d,c);h+=`<tr><td>${key(c)}${esc(c.name)} <span class="reg">${DSRC[c.src]}</span></td><td>${f(s.lo)}</td><td>${f(s.avg)}</td><td>${f(s.hi)}</td></tr>`}
+    h+='</table>'}
+  $('dbgStats').innerHTML=h||'<div class="mut">No channels</div>'}
+function renderDbg(){const d=DBG.data;dbgLegend(d);
+  if(!d){evEmpty($('dbgChart'),'No data');$('dbgStats').replaceChildren();$('dbgEv').replaceChildren();$('dbgSub').textContent='';return}
+  $('dbgSub').textContent=d.step==60?'1-minute values':d.step==600?'10-minute values (bars = share of time ON)':'hourly values (bars = share of time ON)';
+  dbgChart($('dbgChart'),d);renderDbgStats(d);renderDbgEv(d)}
+function renderDbgEv(d){const ev=(d.ev||[]).filter(e=>!DBG.hide.has(e[1])&&dCh().some(c=>c.src==e[1])),next={},toNow=d.range!='yday';
+  $('dbgEvSub').textContent=ev.length?`${ev.length}${(d.ev||[]).length>=200?' newest':''}, ${DBG_TXT[d.range]}`:'';
   let h='<table><tr><th>Time</th><th>Input</th><th>Change</th><th>Lasted</th></tr>';
   if(!ev.length)h+='<tr><td colspan="4" class="mut">No changes in this period</td></tr>';
-  for(const e of ev){const nx=next[e[1]],last=nx!=null?hpSec(nx-e[0]):toNow?'still, '+hpSec(d.now-e[0]):'—';next[e[1]]=e[0];   // newest first
+  for(const e of ev){const nx=next[e[1]],last=nx!=null?dbgSec(nx-e[0]):toNow?'still, '+dbgSec(d.now-e[0]):'—';next[e[1]]=e[0];   // newest first
     h+=`<tr><td>${new Date(e[0]*1000).toLocaleString('en-GB',{weekday:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})}</td>`+
-      `<td>${nm[e[1]]}</td><td><span class="flag${e[2]?e[1]==1?' err':' on':''}">${e[2]?'ON':'OFF'}</span></td><td>${last}</td></tr>`}
-  $('hpEv').innerHTML=h+'</table>'}
-$('hpRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;HP.range=r;
-  [...$('hpRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadHp()};
-function fillHp(c){if(!c)return;$('hpCh').value=c.ch;$('hpVs').value=c.vs;$('hpRl').value=c.rl;$('hpR25').value=c.r25;$('hpBeta').value=c.beta;
-  $('hpOfs').value=c.ofs;$('hpInv1').checked=!!c.inv[0];$('hpInv2').checked=!!c.inv[1];hpChUi()}
-function hpChUi(){const a3=$('hpCh').value=='3';$('hpChTag').textContent=a3?'ADC02':'ADC01';$('hpHeat').style.display=a3&&+$('hpRl').value<1000?'block':'none'}
-function hpChChange(){const a3=$('hpCh').value=='3',rl=+$('hpRl').value;   // offer the usual resistor for the chosen input
-  if(a3&&rl==10000)$('hpRl').value=200;if(!a3&&rl==200)$('hpRl').value=10000;hpChUi()}
-async function saveHp(){
-  if(done(await call('/api/config',{section:'hp',ch:$('hpCh').value,vs:$('hpVs').value,rl:$('hpRl').value,r25:$('hpR25').value,beta:$('hpBeta').value,
-    ofs:$('hpOfs').value,inv1:+$('hpInv1').checked,inv2:+$('hpInv2').checked}),'Heat pump settings saved')){await loadConfig();loadHp()}}
-setInterval(()=>{if(TAB=='hp'&&!document.hidden)loadHpLive()},3000);
-setInterval(()=>{if(TAB=='hp'&&!document.hidden)loadHp()},60000);
+      `<td><span class="ev-key" style="background:${dColor(e[1])}"></span> ${esc(dName(e[1]))}</td><td><span class="flag${e[2]?' on':''}">${e[2]?'ON':'OFF'}</span></td><td>${last}</td></tr>`}
+  $('dbgEv').innerHTML=h+'</table>'}
+$('dbgRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;DBG.range=r;
+  [...$('dbgRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadDbg()};
+async function dbgClear(){
+  if(!confirm('Delete all debug history (inputs, temperatures and changes) on the controller? The channels stay. This cannot be undone.'))return;
+  if(done(await call('/api/dbg/clear'),'Debug history cleared'))loadDbg()}
+async function dbgDel(src){const c=dCh().find(c=>c.src==src);if(!c)return;
+  if(!confirm(`Delete channel "${c.name}" (${DSRC[src]})? Its history stays; add ${DSRC[src]} again to see it.`))return;
+  if(done(await call('/api/config',{section:'dbg',op:'del',src}),'Channel deleted')){ddClose();loadDbg()}}
+// add / edit dialog; DD.src = channel being edited, -1 = adding
+const DD={src:-1};
+function ddOpen(src){const c=dCh().find(c=>c.src==src),free=DSRC.map((_,i)=>i).filter(i=>i==src||!dCh().some(c=>c.src==i));
+  if(!free.length)return;DD.src=c?src:-1;
+  $('ddTitle').textContent=c?`Edit channel — ${DSRC[src]}`:'Add channel';
+  $('ddSrc').innerHTML=free.map(i=>`<option value="${i}">${DSRC_TXT[i]}</option>`).join('');$('ddSrc').disabled=!!c;
+  $('ddSrc').value=c?src:free[0];$('ddName').value=c?c.name:'';$('ddInv').checked=!!(c&&c.inv);
+  const a=c&&c.src>=8?c:{vs:5,rl:+$('ddSrc').value==9?200:10000,r25:10000,beta:3950,ofs:0};
+  $('ddVs').value=a.vs;$('ddRl').value=a.rl;$('ddR25').value=a.r25;$('ddBeta').value=a.beta;$('ddOfs').value=a.ofs;
+  $('ddDel').style.display=c?'':'none';ddUi();$('dbgDlg').classList.add('on');$('ddName').focus()}
+function ddSrcChange(){const s=+$('ddSrc').value,rl=+$('ddRl').value;   // offer the usual resistor for the chosen ADC input
+  if(s==9&&rl==10000)$('ddRl').value=200;if(s==8&&rl==200)$('ddRl').value=10000;ddUi()}
+function ddUi(){const s=+$('ddSrc').value,an=s>=8;
+  document.querySelectorAll('#dbgDlg .ddX').forEach(e=>e.style.display=an?'none':'');
+  document.querySelectorAll('#dbgDlg .ddA').forEach(e=>e.style.display=an?'':'none');
+  $('ddHeat').style.display=s==9&&+$('ddRl').value<1000?'block':'none';
+  $('ddHelp').innerHTML=an?`Wiring: NTC between the 5V terminal and ${DSRC[s]}. The input has a resistor to GND (ADC02 has 200 Ω on the board,
+    it is the 4–20 mA input; on ADC01 add your own, e.g. 10 kΩ), so the two make a divider: R<sub>NTC</sub> = R × (supply − V) / V, then °C from Beta.`:
+    `${DSRC[s]} is an optocoupler input: ON while the contact is closed, unless inverted.`;
+  ddLive()}
+function ddLive(){const c=dCh().find(c=>c.src==DD.src);   // live reading with the saved values, while editing an NTC
+  $('ddLive').textContent=c&&c.src>=8?(c.err?'Now: sensor '+c.err:`Now: ${c.v.toFixed(3)} V · NTC ${dbgOhm(c.ohm)} → ${c.t.toFixed(1)} °C (saved values)`):''}
+function ddClose(){DD.src=-1;$('dbgDlg').classList.remove('on')}
+async function ddSave(){const s=+$('ddSrc').value,name=$('ddName').value.trim();
+  if(!name){toast('Enter a name');return}
+  const q={section:'dbg',op:DD.src>=0?'edit':'add',src:s,name};
+  if(s<8)q.inv=+$('ddInv').checked;
+  else Object.assign(q,{vs:$('ddVs').value,rl:$('ddRl').value,r25:$('ddR25').value,beta:$('ddBeta').value,ofs:$('ddOfs').value});
+  if(done(await call('/api/config',q),DD.src>=0?'Channel saved':'Channel added')){ddClose();loadDbg()}}
+setInterval(()=>{if(TAB=='dbg'&&!document.hidden)loadDbgLive()},3000);
+setInterval(()=>{if(TAB=='dbg'&&!document.hidden)loadDbg()},60000);
 
 // ---------- telegram ----------
 const TGMAX=10;
