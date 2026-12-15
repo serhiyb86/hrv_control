@@ -187,6 +187,10 @@ struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a
 // the alerts / the daily summary. No "tn" key yet (older firmware): every chat gets both.
 const uint32_t TN_MAGIC = 0x544E3031;   // "TN01"
 struct TnCfg { uint32_t magic; uint16_t al, rp; uint8_t evFilt, evHealth; uint16_t filtH; };
+// Bot language per Telegram user (from.id), NVS key "tglang": the users who chose Ukrainian; everyone else gets English
+const uint32_t TGL_MAGIC = 0x54474C31;   // "TGL1"
+const int TGL_N = 16;
+struct TgLang { uint32_t magic; int64_t uk[TGL_N]; };   // 0 = empty slot
 // Filter hours: minutes the unit ran since the last filter change, NVS key "filt"
 const uint32_t FILT_MAGIC = 0x46494C31;   // "FIL1"
 struct FiltCnt { uint32_t magic; uint32_t runMin, resetT; };   // resetT = time of the last reset, 0 = unknown
@@ -325,7 +329,7 @@ String timerLast;   // last timer action, shown in the UI
 const int AC_RELAY = 0;                      // board relay 1
 AcCfg ac;
 uint8_t acSt = 0;                            // 0 off, 1 waiting, 2 cooling, 3 blocked
-String acWhy = "disabled";
+String acWhy = "disabled", acWhyU = "вимкнено";   // reason in English (web, log) and Ukrainian (bot)
 bool acManOff = false, acTurnedOn = false;   // unit switched off by hand; ByPass cond switched the unit on
 uint32_t acSinceMs = 0, acSwitchMs = 0;      // last relay change (for the UI / for the hold time)
 
@@ -342,6 +346,8 @@ const uint32_t SCAN_MS = 15000;
 ScanRes scanRes;
 const char *SPL_MODE[] = {"auto", "cool", "heat", "dry", "fan"};
 const char *SPL_FAN[] = {"auto", "min", "low", "medium", "high", "max"};
+const char *SPL_MODE_UK[] = {"авто", "охолодження", "обігрів", "осушення", "вентилятор"};
+const char *SPL_FAN_UK[] = {"авто", "мін", "низька", "середня", "висока", "макс"};
 
 TgCfg tg;
 NetworkClientSecure tgTls;
@@ -356,6 +362,14 @@ int64_t tgRejId = 0; String tgRejName; uint32_t tgRejMs = 0;   // last chat that
 bool tgCmdsDue = true;                       // register the command list (Menu button) after boot / token change
 uint32_t tgActiveMs = 0;                     // last update received: poll every second for a minute after it
 TgPend tgPend[TG_CHATS];
+TgLang tgl;                                  // users who chose Ukrainian (NVS key "tglang")
+int64_t tgUid = 0;                           // Telegram user whose command / button is being handled
+
+// Bot texts in two languages. trUk is set only while the bot handles a command or a button of a user who chose
+// Ukrainian; everything else (web, log, alerts, reports) gets English. Shared functions pick their text with L().
+bool trUk = false;
+const char *Lc(const char *en, const char *uk) { return trUk ? uk : en; }
+String L(const char *en, const char *uk) { return String(trUk ? uk : en); }
 
 TnCfg tn;
 FiltCnt filt;
@@ -398,13 +412,14 @@ BsSen bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}, bsOut = {NAN, NAN, 0, 0, 0,
 BsDayCnt bsDay;
 BsTn bsn;
 uint8_t bsSt = 0;                            // 0 disabled, 1 off by hand, 2 waiting, 3 drying, 4 cooling, 5 warming, 6 blocked, 7 manual run
-String bsWhy = "disabled";
+String bsWhy = "disabled", bsWhyU = "вимкнено";   // like acWhy / acWhyU
 uint32_t bsReadMs = 0, bsTickMs = 0, bsSinceMs = 0, bsSwitchMs = 0, bsRunEndMs = 0, bsDaySavedSec = 0;
 bool bsRun = false;                          // Run for N min (RAM only)
 BsAcc bsAcc = {};
 BsRec bsBuf[4]; int bsBufN = 0;
 uint32_t bsLastDay = 0; bool bsHistInit = false;
 const char *BS_ST[] = {"disabled", "off", "waiting", "drying", "cooling", "warming", "blocked", "manual run"};
+const char *BS_ST_UK[] = {"вимкнено", "вимк", "очікує", "осушує", "охолоджує", "прогріває", "заблоковано", "ручний запуск"};
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -532,6 +547,8 @@ void loadConfig() {
   if (tg.magic != TG_MAGIC) tgDefaults();
   if (prefs.getBytesLength("tn") == sizeof tn) prefs.getBytes("tn", &tn, sizeof tn);
   if (tn.magic != TN_MAGIC) tn = {TN_MAGIC, 0x3FF, 0x3FF, 1, 1, 2000};
+  if (prefs.getBytesLength("tglang") == sizeof tgl) prefs.getBytes("tglang", &tgl, sizeof tgl);
+  if (tgl.magic != TGL_MAGIC) { memset(&tgl, 0, sizeof tgl); tgl.magic = TGL_MAGIC; }
   if (prefs.getBytesLength("filt") == sizeof filt) prefs.getBytes("filt", &filt, sizeof filt);
   if (filt.magic != FILT_MAGIC) filt = {FILT_MAGIC, 0, 0};
   if (prefs.getBytesLength("pr") == sizeof pr) prefs.getBytes("pr", &pr, sizeof pr);
@@ -606,6 +623,7 @@ void saveConfig() { prefs.putBytes("cfg", &cfg, sizeof cfg); }
 void saveAc() { prefs.putBytes("ac", &ac, sizeof ac); }
 void saveTg() { prefs.putBytes("tg", &tg, sizeof tg); }
 void saveTn() { prefs.putBytes("tn", &tn, sizeof tn); }
+void saveTgl() { prefs.putBytes("tglang", &tgl, sizeof tgl); }
 void saveFilt() { prefs.putBytes("filt", &filt, sizeof filt); }
 void savePr() { prefs.putBytes("pr", &pr, sizeof pr); }
 void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
@@ -931,8 +949,8 @@ void acRelay(bool on, const char *src) {
 }
 
 // Opens the relay (if closed) and hands control back to the timer
-void acStop(uint8_t st, const String &why, const char *src) {
-  acSt = st; acWhy = why;
+void acStop(uint8_t st, const String &why, const String &whyU, const char *src) {
+  acSt = st; acWhy = why; acWhyU = whyU;
   if (!relayState[AC_RELAY]) return;
   acRelay(false, src);
   tnClear(TN_BYP, "🌬 ByPass cond OFF: " + why);
@@ -943,60 +961,73 @@ void acStop(uint8_t st, const String &why, const char *src) {
 
 void acTick() {
   if (!ac.on) {   // only once when it gets disabled; afterwards relay 1 is free for the Relays page
-    if (acSt != 0) acStop(0, "disabled", "ByPass cond disabled");
+    if (acSt != 0) acStop(0, "disabled", "вимкнено", "ByPass cond disabled");
     return;
   }
-  if (!linkOk) { acStop(3, "no link to the unit", "ByPass cond: link lost"); return; }
+  if (!linkOk) { acStop(3, "no link to the unit", "немає зв'язку з установкою", "ByPass cond: link lost"); return; }
   if (restorePending) return;
   float ra = tempOf(R_RA), fr = tempOf(R_FR);
   if (isnan(ra) || isnan(fr) || (regOk[R_ERR] && (regs[R_ERR] & (ERR_OUT | ERR_ROOM)))) {
-    acStop(3, "temperature sensor error (R20)", "ByPass cond: sensor error"); return;
+    acStop(3, "temperature sensor error (R20)", "помилка датчика температури (R20)", "ByPass cond: sensor error"); return;
   }
-  if (acManOff) { acStop(1, "unit switched off by hand, waits for the next timer ON or a manual ON", "ByPass cond"); return; }
+  if (acManOff) { acStop(1, "unit switched off by hand, waits for the next timer ON or a manual ON",
+                       "установку вимкнено вручну, чекає наступного УВІМК за таймером або вручну", "ByPass cond"); return; }
   if (ac.hrs) {
-    if (!timeValid()) { acStop(1, "time not synced (allowed hours are set)", "ByPass cond"); return; }
+    if (!timeValid()) { acStop(1, "time not synced (allowed hours are set)", "час не синхронізовано (задано дозволені години)", "ByPass cond"); return; }
     time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
     int m = tm.tm_hour * 60 + tm.tm_min;
     bool in = ac.from < ac.to ? (m >= ac.from && m < ac.to) : (m >= ac.from || m < ac.to);
     if (!in) {
-      char b[60];
+      char b[60], bu[100];
       snprintf(b, sizeof b, "outside allowed hours %02d:%02d–%02d:%02d", ac.from / 60, ac.from % 60, ac.to / 60, ac.to % 60);
-      acStop(1, b, "ByPass cond: end of allowed hours"); return;
+      snprintf(bu, sizeof bu, "поза дозволеними годинами %02d:%02d–%02d:%02d", ac.from / 60, ac.from % 60, ac.to / 60, ac.to % 60);
+      acStop(1, b, bu, "ByPass cond: end of allowed hours"); return;
     }
   }
   bool cooling = relayState[AC_RELAY];
   float lim = ra - ac.d + (cooling ? ac.hyst : 0);   // outdoor limit that applies now
   bool need = cooling ? !(ra <= ac.tgt - ac.hyst || fr > lim) : (ra > ac.tgt && fr <= lim);
-  char why[120];
-  if (need) snprintf(why, sizeof why, "room %.0f °C, desired %d °C · outdoor %.0f °C (needs ≤ %.0f °C)", ra, ac.tgt, fr, lim);
-  else if (ra <= ac.tgt - (cooling ? ac.hyst : 0)) snprintf(why, sizeof why, "room %.0f °C is not above %d °C", ra, ac.tgt);
-  else snprintf(why, sizeof why, "outdoor %.0f °C is not cool enough (needs ≤ %.0f °C)", fr, lim);
+  char why[120], whyU[200];
+  if (need) {
+    snprintf(why, sizeof why, "room %.0f °C, desired %d °C · outdoor %.0f °C (needs ≤ %.0f °C)", ra, ac.tgt, fr, lim);
+    snprintf(whyU, sizeof whyU, "кімната %.0f °C, бажано %d °C · надворі %.0f °C (потрібно ≤ %.0f °C)", ra, ac.tgt, fr, lim);
+  } else if (ra <= ac.tgt - (cooling ? ac.hyst : 0)) {
+    snprintf(why, sizeof why, "room %.0f °C is not above %d °C", ra, ac.tgt);
+    snprintf(whyU, sizeof whyU, "кімната %.0f °C не вище %d °C", ra, ac.tgt);
+  } else {
+    snprintf(why, sizeof why, "outdoor %.0f °C is not cool enough (needs ≤ %.0f °C)", fr, lim);
+    snprintf(whyU, sizeof whyU, "надворі %.0f °C, недостатньо прохолодно (потрібно ≤ %.0f °C)", fr, lim);
+  }
   uint32_t holdMs = ac.hold * 60000UL;
   if (need != cooling && acSwitchMs && millis() - acSwitchMs < holdMs) {
     acSt = cooling ? 2 : 1;
-    acWhy = String(why) + " · min hold time, can switch in " + String((holdMs - (millis() - acSwitchMs) + 59999) / 60000) + " min";
+    String m = String((holdMs - (millis() - acSwitchMs) + 59999) / 60000);
+    acWhy = String(why) + " · min hold time, can switch in " + m + " min";
+    acWhyU = String(whyU) + " · мін. час утримання, перемкне через " + m + " хв";
     return;
   }
   if (need && !cooling) {
     if (!unitOn()) {
-      if (!setPower(true, "ByPass cond")) { acSt = 3; acWhy = "cannot switch the unit on: " + mbLastErr; return; }
+      if (!setPower(true, "ByPass cond")) {
+        acSt = 3; acWhy = "cannot switch the unit on: " + mbLastErr; acWhyU = "не вдається увімкнути установку: " + mbLastErr; return;
+      }
       acTurnedOn = true;
     }
     acRelay(true, "ByPass cond");
     if (tg.evByp) tnAlert(TN_BYP, String("🌬 ByPass cond ON: ") + why);
   } else if (!need && cooling) {
-    acStop(1, why, "ByPass cond");
+    acStop(1, why, whyU, "ByPass cond");
   }
-  acSt = need ? 2 : 1; acWhy = why;
+  acSt = need ? 2 : 1; acWhy = why; acWhyU = whyU;
 }
 
 // Checks and stores new ByPass cond settings (web and Telegram). Returns an error text, empty when saved.
 String acApply(AcCfg a, const char *src) {
   a.tgt = constrain(a.tgt, 10, 35); a.d = constrain(a.d, 0, 15); a.hyst = constrain(a.hyst, 0, 5);
   a.hold = constrain(a.hold, 0, 240); a.from %= 1440; a.to %= 1440;
-  if (a.hrs && a.from == a.to) return "start and end time must differ";
+  if (a.hrs && a.from == a.to) return L("start and end time must differ", "початок і кінець мають відрізнятися");
   int s = splOfRelay(AC_RELAY);
-  if (a.on && s >= 0) return String("relay 1 is used by split AC ") + spl[s].name;
+  if (a.on && s >= 0) return L("relay 1 is used by split AC ", "реле 1 зайняте кондиціонером ") + spl[s].name;
   ac = a;
   saveAc();
   addLog("%s: ByPass cond saved (%s, desired %d °C, delta %d °C)", src, ac.on ? "enabled" : "disabled", ac.tgt, ac.d);
@@ -1010,7 +1041,7 @@ String acApply(AcCfg a, const char *src) {
 const char *prName(int m) { return m == 1 ? "Boost" : "Away"; }
 
 String prStart(int m, const char *src) {   // returns an error text, empty when started
-  if (!linkOk) return "no link to the unit";
+  if (!linkOk) return L("no link to the unit", "немає зв'язку з установкою");
   if (!prs.m) {
     prs.pOn = unitOn();
     prs.pS = supLvl() >= 0 ? supLvl() : des.sup;
@@ -1026,7 +1057,7 @@ String prStart(int m, const char *src) {   // returns an error text, empty when 
   acManOff = false;
   if (m == 1) addLog("%s: Boost S%d / E%d for %d min", src, s, e, pr.bm);
   else addLog("%s: Away S%d / E%d", src, s, e);
-  return ok ? String("") : "write failed: " + mbLastErr;
+  return ok ? String("") : L("write failed: ", "помилка запису: ") + mbLastErr;
 }
 
 void prEnd(bool back, const char *src) {
@@ -1124,11 +1155,11 @@ String modelName(int16_t p, int16_t m) {
 }
 
 String splStateTxt(const SplitSt &s) {
-  if (!s.on) return "off";
-  String t = SPL_MODE[s.mode];
+  if (!s.on) return L("off", "вимк");
+  String t = Lc(SPL_MODE[s.mode], SPL_MODE_UK[s.mode]);
   if (s.mode != 4) { t += ' '; t += s.temp; t += " °C"; }
-  t += ", fan "; t += SPL_FAN[s.fan];
-  if (s.swing) t += ", swing";
+  t += Lc(", fan ", ", вент. "); t += Lc(SPL_FAN[s.fan], SPL_FAN_UK[s.fan]);
+  if (s.swing) t += Lc(", swing", ", гойдання");
   return t;
 }
 
@@ -1180,9 +1211,9 @@ bool splSendCmd(int i, int c, const char *src) {
 // Off timer (web and Telegram). It needs something to send: kind 1 must be on, kind 2 needs the off command.
 String splOffCheck(int i) {
   const SplitUnit &u = spl[i];
-  if (u.kind == 1) return u.st.on ? "" : "the AC is off";
-  if (u.kind == 2) return u.offCmd >= 0 ? "" : "set the off command first";
-  return "IR not set up";
+  if (u.kind == 1) return u.st.on ? String("") : L("the AC is off", "кондиціонер вимкнений");
+  if (u.kind == 2) return u.offCmd >= 0 ? String("") : L("set the off command first", "спершу задайте команду вимкнення");
+  return L("IR not set up", "ІЧ не налаштовано");
 }
 void splOffTimer(int i, uint32_t sec, const char *src) {   // sec 0 cancels
   SplitRun &r = splRun[i];
@@ -1501,21 +1532,49 @@ void tgSendNext() {
 }
 
 // The Menu button next to the text field
-void tgRegisterCommands() {
-  static const char *const C[][2] = {
-    {"menu", "Main menu"}, {"status", "Unit state, temperatures, ByPass cond, split ACs"},
-    {"on", "Switch the unit on"}, {"off", "Switch the unit off"}, {"speed", "Fan speed: /speed 5 or /speed 5 4"},
-    {"boost", "Boost: high speed for a while, then back"}, {"away", "Away: low speed until stopped"},
-    {"stop", "Stop Boost / Away and go back"},
-    {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"}, {"basement", "Basement vent: humidity, fan"},
-    {"today", "Energy report for today"}, {"week", "Energy report for the last 7 days"}, {"help", "List of commands"}};
+// uk: Ukrainian descriptions; chat: 0 = the default list, else only for this private chat (= the user's ID)
+void tgCommandsFor(bool uk, int64_t chat) {
+  static const char *const C[][3] = {
+    {"menu", "Main menu", "Головне меню"},
+    {"status", "Unit state, temperatures, ByPass cond, split ACs", "Стан установки, температури, ByPass cond, кондиціонери"},
+    {"on", "Switch the unit on", "Увімкнути установку"}, {"off", "Switch the unit off", "Вимкнути установку"},
+    {"speed", "Fan speed: /speed 5 or /speed 5 4", "Швидкість вентиляторів: /speed 5 або /speed 5 4"},
+    {"boost", "Boost: high speed for a while, then back", "Турбо: висока швидкість на час, потім назад"},
+    {"away", "Away: low speed until stopped", "Нема вдома: низька швидкість до зупинки"},
+    {"stop", "Stop Boost / Away and go back", "Зупинити Турбо / Нема вдома і повернутись"},
+    {"bypass", "ByPass cond (free cooling by bypass)", "ByPass cond (вільне охолодження через байпас)"},
+    {"split", "Split ACs remote", "Пульт кондиціонерів"},
+    {"basement", "Basement vent: humidity, fan", "Вентиляція підвалу: вологість, вентилятор"},
+    {"today", "Energy report for today", "Звіт за сьогодні (англійською)"},
+    {"week", "Energy report for the last 7 days", "Звіт за 7 днів (англійською)"},
+    {"lang", "Language: Українська / English", "Мова: українська / English"},
+    {"help", "List of commands", "Список команд"}};
   String b = "{\"commands\":[";
   for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
     if (i) b += ',';
-    b += "{\"command\":\""; b += C[i][0]; b += "\",\"description\":\""; b += C[i][1]; b += "\"}";
+    b += "{\"command\":\""; b += C[i][0]; b += "\",\"description\":\""; b += C[i][uk ? 2 : 1]; b += "\"}";
   }
-  b += "]}";
+  b += "]";
+  if (chat) b += ",\"scope\":{\"type\":\"chat\",\"chat_id\":" + i64s(chat) + "}";
+  b += "}";
   tgPush({0, 0, 3, b, "", ""});
+}
+// After boot / token change: the default list, plus the Ukrainian one for each user who chose it
+void tgRegisterCommands() {
+  tgCommandsFor(false, 0);
+  for (int i = 0; i < TGL_N; i++) if (tgl.uk[i]) tgCommandsFor(true, tgl.uk[i]);
+}
+
+bool tgIsUk(int64_t uid) { for (int i = 0; i < TGL_N; i++) if (uid && tgl.uk[i] == uid) return true; return false; }
+// Switches the user's language, stored at once. Returns false when the table is full.
+bool tgSetUk(int64_t uid, bool uk) {
+  if (!uid || tgIsUk(uid) == uk) return true;
+  int i = 0;
+  if (uk) { while (i < TGL_N && tgl.uk[i]) i++; if (i == TGL_N) return false; tgl.uk[i] = uid; }
+  else for (; i < TGL_N; i++) if (tgl.uk[i] == uid) tgl.uk[i] = 0;
+  saveTgl();
+  if (uid > 0) tgCommandsFor(uk, uid);   // Menu button list of a private chat
+  return true;
 }
 
 // ---- screens. Every screen is one message: text plus buttons; buttons edit the same message.
@@ -1526,11 +1585,12 @@ String tgTemp(int r) { float v = tempOf(r); return isnan(v) ? String("—") : St
 String tgLvl(int l) { return l < 0 ? String("—") : String(l); }
 String tgDur(uint32_t sec) {
   uint32_t m = (sec + 59) / 60;
-  if (m < 60) return String(m) + " min";
-  return String(m / 60) + " h" + (m % 60 ? " " + String(m % 60) + " min" : String(""));
+  if (m < 60) return String(m) + Lc(" min", " хв");
+  return String(m / 60) + Lc(" h", " год") + (m % 60 ? " " + String(m % 60) + Lc(" min", " хв") : String(""));
 }
 String tgHm(int mod) { char b[8]; snprintf(b, sizeof b, "%02d:%02d", mod / 60 % 24, mod % 60); return b; }
 const char *const TG_DAY[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+const char *const TG_DAY_UK[] = {"Нд", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
 
 // Next weekly-timer switch: minutes from now (-1 none); on = what it switches to
 int timerNext(bool &on) {
@@ -1550,82 +1610,85 @@ int timerNext(bool &on) {
 String tgWhen(int minsFromNow) {   // "22:00" today, "Tue 07:00" later
   uint32_t now = nowT(), t = now - now % 60 + minsFromNow * 60UL;
   struct tm a, b; localTm(now, a); localTm(t, b);
-  String s = b.tm_yday == a.tm_yday ? String("") : String(TG_DAY[b.tm_wday]) + " ";
+  String s = b.tm_yday == a.tm_yday ? String("") : String(Lc(TG_DAY[b.tm_wday], TG_DAY_UK[b.tm_wday])) + " ";
   return s + tgHm(b.tm_hour * 60 + b.tm_min);
 }
 
 String tgAcState() {
-  if (!ac.on) return "disabled";
-  static const char *const S[] = {"off", "waiting", "cooling", "blocked"};
-  return String(S[acSt & 3]) + " — " + acWhy;
+  if (!ac.on) return L("disabled", "вимкнено");
+  static const char *const S[] = {"off", "waiting", "cooling", "blocked"}, *const SU[] = {"вимк", "очікує", "охолоджує", "заблоковано"};
+  return String(Lc(S[acSt & 3], SU[acSt & 3])) + " — " + (trUk ? acWhyU : acWhy);
 }
+const char *tgBsSt(int i) { return Lc(BS_ST[i], BS_ST_UK[i]); }
+const char *tgPrName(int m) { return m == 1 ? Lc("Boost", "Турбо") : Lc("Away", "Нема вдома"); }
 
 String tgBsSen(const BsSen &s) {
   if (!bsOk(s)) return "— (" + s.err + ")";
-  return String(s.t, 1) + " °C · " + String(s.rh, 0) + " % · AH " + String(absHum(s.t, s.rh), 1) + " g/m³";
+  return String(s.t, 1) + " °C · " + String(s.rh, 0) + " % · AH " + String(absHum(s.t, s.rh), 1) + Lc(" g/m³", " г/м³");
 }
 
 String tgBsLine() {   // one line for /status
-  String t = bsOk(bsIn) ? String(bsIn.rh, 0) + " % · " + String(bsIn.t, 1) + " °C" : String("sensor error");
-  return t + " · fan " + (relayState[BS_RELAY] ? "ON" : "OFF") + " (" + BS_ST[bsSt] + ")";
+  String t = bsOk(bsIn) ? String(bsIn.rh, 0) + " % · " + String(bsIn.t, 1) + " °C" : L("sensor error", "помилка датчика");
+  return t + Lc(" · fan ", " · вентилятор ") + (relayState[BS_RELAY] ? Lc("ON", "УВІМК") : Lc("OFF", "ВИМК")) + " (" + tgBsSt(bsSt) + ")";
 }
 
 String tgSplLine(int i) {
   const SplitUnit &u = spl[i];
   String s = u.kind == 1 ? splStateTxt(u.st)
-           : u.kind == 2 ? (splRun[i].last >= 0 ? String("last \"") + u.cmd[splRun[i].last] + "\"" : String("—"))
-           : String("IR not set up");
-  if (splRun[i].offSet) s += " · off in " + tgDur((splRun[i].offAtMs - millis()) / 1000);
-  if (splHasFb(i)) { int c = splComp(i); s += c < 0 ? " · compressor ?" : c ? " · 🌀" : " · ⏸"; }
+           : u.kind == 2 ? (splRun[i].last >= 0 ? L("last \"", "останнє \"") + u.cmd[splRun[i].last] + "\"" : String("—"))
+           : L("IR not set up", "ІЧ не налаштовано");
+  if (splRun[i].offSet) s += L(" · off in ", " · вимкнення через ") + tgDur((splRun[i].offAtMs - millis()) / 1000);
+  if (splHasFb(i)) { int c = splComp(i); s += c < 0 ? Lc(" · compressor ?", " · компресор ?") : c ? " · 🌀" : " · ⏸"; }
   return s;
 }
 
 String tgCompTxt(int i) {   // "" without compressor feedback
   if (!splHasFb(i)) return "";
   int c = splComp(i);
-  if (c < 0) return "\nCompressor: ⚠️ input X" + String(spl[i].relay) + " not readable";
-  return String("\nCompressor: ") + (c ? "🌀 running" : "⏸ stopped") + " · " + tgDur(splCompSec(i));
+  if (c < 0) return L("\nCompressor: ⚠️ input X", "\nКомпресор: ⚠️ вхід X") + String(spl[i].relay) + Lc(" not readable", " не читається");
+  return L("\nCompressor: ", "\nКомпресор: ") + (c ? Lc("🌀 running", "🌀 працює") : Lc("⏸ stopped", "⏸ зупинений")) + " · " + tgDur(splCompSec(i));
 }
 
 String tgUpdated() {
   if (!timeValid()) return "";
   struct tm tm; localTm(nowT(), tm);
-  char b[24]; snprintf(b, sizeof b, "\n\nUpdated %02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+  char b[40]; snprintf(b, sizeof b, Lc("\n\nUpdated %02d:%02d:%02d", "\n\nОновлено %02d:%02d:%02d"), tm.tm_hour, tm.tm_min, tm.tm_sec);
   return b;
 }
 
 String tgStatusTxt() {
   String t;
-  if (!linkOk) t += "⚠️ No link to the unit\n";
+  if (!linkOk) t += L("⚠️ No link to the unit\n", "⚠️ Немає зв'язку з установкою\n");
   if (regOk[R_POWER]) {
-    t += unitOn() ? "🟢 Unit ON" : "⚪ Unit OFF";
-    if (unitOn()) t += " · supply " + tgLvl(supLvl()) + " · exhaust " + tgLvl(exhLvl());
-  } else t += "Unit: —";
-  t += "\n🌡 Room " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
-  t += "\n     Supply " + tgTemp(R_SA) + " · Exhaust " + tgTemp(R_OA);
-  if (regOk[R_STATUS] && (regs[R_STATUS] & ST_DEFROST)) t += "\n❄️ Defrosting";
-  if (regOk[R_ERR] && regs[R_ERR]) t += "\n⚠️ Unit error code " + String(regs[R_ERR]);
-  if (prs.m == 1) t += "\n🚀 Boost · " + tgDur(prLeft()) + " left";
-  else if (prs.m == 2) t += "\n🏖 Away · until stopped";
-  if (prs.m) t += String(", then back to ") + (prs.pOn ? "ON · supply " + String(prs.pS) + " · exhaust " + String(prs.pE) : String("OFF"));
-  t += "\n⚙️ Speed: ";
-  if (prs.m) t += String(prName(prs.m)) + " (rules paused)";
-  else if (!cfg.rulesOn) t += "manual";
-  else if (activeRule >= 0) t += "temperature rule " + String(activeRule + 1);
-  else t += "temperature rules (none matches)";
+    t += unitOn() ? Lc("🟢 Unit ON", "🟢 Установка УВІМК") : Lc("⚪ Unit OFF", "⚪ Установка ВИМК");
+    if (unitOn()) t += L(" · supply ", " · приплив ") + tgLvl(supLvl()) + Lc(" · exhaust ", " · витяжка ") + tgLvl(exhLvl());
+  } else t += L("Unit: —", "Установка: —");
+  t += L("\n🌡 Room ", "\n🌡 Кімната ") + tgTemp(R_RA) + Lc(" · Outdoor ", " · Надворі ") + tgTemp(R_FR);
+  t += L("\n     Supply ", "\n     Приплив ") + tgTemp(R_SA) + Lc(" · Exhaust ", " · Витяжка ") + tgTemp(R_OA);
+  if (regOk[R_STATUS] && (regs[R_STATUS] & ST_DEFROST)) t += L("\n❄️ Defrosting", "\n❄️ Відтавання");
+  if (regOk[R_ERR] && regs[R_ERR]) t += L("\n⚠️ Unit error code ", "\n⚠️ Код помилки установки ") + String(regs[R_ERR]);
+  if (prs.m == 1) t += L("\n🚀 Boost · ", "\n🚀 Турбо · ще ") + tgDur(prLeft()) + Lc(" left", "");
+  else if (prs.m == 2) t += L("\n🏖 Away · until stopped", "\n🏖 Нема вдома · до зупинки");
+  if (prs.m) t += L(", then back to ", ", потім назад до ") +
+                  (prs.pOn ? L("ON · supply ", "УВІМК · приплив ") + String(prs.pS) + Lc(" · exhaust ", " · витяжка ") + String(prs.pE) : L("OFF", "ВИМК"));
+  t += L("\n⚙️ Speed: ", "\n⚙️ Швидкість: ");
+  if (prs.m) t += String(tgPrName(prs.m)) + Lc(" (rules paused)", " (правила на паузі)");
+  else if (!cfg.rulesOn) t += Lc("manual", "вручну");
+  else if (activeRule >= 0) t += L("temperature rule ", "температурне правило ") + String(activeRule + 1);
+  else t += Lc("temperature rules (none matches)", "температурні правила (жодне не підходить)");
   if (cfg.timerOn) {
-    t += "\n⏱ Timer on";
+    t += L("\n⏱ Timer on", "\n⏱ Таймер увімкнено");
     bool on = false; int m;
-    if (timeValid() && (m = timerNext(on)) >= 0) t += String(" · next ") + (on ? "ON " : "OFF ") + tgWhen(m);
+    if (timeValid() && (m = timerNext(on)) >= 0) t += L(" · next ", " · далі ") + (on ? Lc("ON ", "УВІМК ") : Lc("OFF ", "ВИМК ")) + tgWhen(m);
     if (manualMs) {
-      t += "\n     changed by hand";
+      t += L("\n     changed by hand", "\n     змінено вручну");
       uint32_t el = (millis() - manualMs) / 1000;
-      if (cfg.revertMin && el < cfg.revertMin * 60UL) t += ", back to the schedule in " + tgDur(cfg.revertMin * 60UL - el);
+      if (cfg.revertMin && el < cfg.revertMin * 60UL) t += L(", back to the schedule in ", ", повернення до розкладу через ") + tgDur(cfg.revertMin * 60UL - el);
     }
-  } else t += "\n⏱ Timer off";
+  } else t += L("\n⏱ Timer off", "\n⏱ Таймер вимкнено");
   t += "\n🌬 ByPass cond: " + tgAcState();
-  if (bs.on) t += "\n💧 Basement: " + tgBsLine();
-  if (tn.evFilt) t += "\n🧽 Filter: " + filtTxt();
+  if (bs.on) t += L("\n💧 Basement: ", "\n💧 Підвал: ") + tgBsLine();
+  if (tn.evFilt) t += L("\n🧽 Filter: ", "\n🧽 Фільтр: ") + (trUk ? String(filt.runMin / 60) + " год з " + String(tn.filtH) + " год" : filtTxt());
   for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
 }
@@ -1741,8 +1804,22 @@ const char TG_HELP[] =
   "/bypass — ByPass cond (free cooling by bypass)\n"
   "/split — split ACs remote\n"
   "/basement — basement vent: humidity, fan Auto / Off / Run\n"
-  "/today, /week — energy reports\n\n"
+  "/today, /week — energy reports\n"
+  "/lang — Українська / English\n\n"
   "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
+const char TG_HELP_UK[] =
+  "Команди (також у кнопці Menu):\n"
+  "/menu — головне меню\n"
+  "/status — установка, температури, ByPass cond, кондиціонери\n"
+  "/on, /off — увімкнути / вимкнути установку\n"
+  "/speed 5 або /speed 5 4 — швидкість вентиляторів (приплив, витяжка), рівні 0–10\n"
+  "/boost, /away — висока швидкість на час / низька до зупинки; /stop повертає назад\n"
+  "/bypass — ByPass cond (вільне охолодження через байпас)\n"
+  "/split — пульт кондиціонерів\n"
+  "/basement — вентиляція підвалу: вологість, вентилятор Авто / Вимк / Запуск\n"
+  "/today, /week — звіти по енергії (англійською)\n"
+  "/lang — English / Українська\n\n"
+  "Додати кондиціонер, сканувати пульт і записати команди можна на вкладці Split ACs веб-інтерфейсу.";
 
 void tgPendInit(int k, int i) {
   tgPend[k].ac = i; tgPend[k].st = spl[i].st;
@@ -1752,74 +1829,78 @@ void tgPendInit(int k, int i) {
 }
 
 String tgPrRow() {   // Boost / Away buttons, or Stop while one runs
-  if (prs.m) return tgB(String("⏹ Stop ") + prName(prs.m) + " and go back", "px");
-  return tgB("🚀 Boost " + String(pr.bm) + " min", "pb") + "," + tgB("🏖 Away", "pa");
+  if (prs.m) return tgB(L("⏹ Stop ", "⏹ Зупинити ") + tgPrName(prs.m) + Lc(" and go back", " і повернутись"), "px");
+  return tgB(L("🚀 Boost ", "🚀 Турбо ") + String(pr.bm) + Lc(" min", " хв"), "pb") + "," + tgB(L("🏖 Away", "🏖 Нема вдома"), "pa");
 }
 
-// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "bs", "td", "wk", "help") as a new message (msgId 0) or in place
+// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "bs", "td", "wk", "help") as a new message (msgId 0) or in place.
+// Texts follow trUk (the user's language); the reports stay in English.
 void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
-  String t, kb, back = tgB("« Menu", "m");
+  String t, kb, back = tgB(L("« Menu", "« Меню"), "m");
   bool html = scr == "td" || scr == "wk";
   if (scr == "st") {
     t = tgStatusTxt();
-    kbRow(kb, tgB("On", "on") + "," + tgB("Off", "off"));
-    kbRow(kb, tgB("Supply −", "s-") + "," + tgB("Supply +", "s+"));
-    kbRow(kb, tgB("Exhaust −", "e-") + "," + tgB("Exhaust +", "e+"));
+    kbRow(kb, tgB(L("On", "Увімк"), "on") + "," + tgB(L("Off", "Вимк"), "off"));
+    kbRow(kb, tgB(L("Supply −", "Приплив −"), "s-") + "," + tgB(L("Supply +", "Приплив +"), "s+"));
+    kbRow(kb, tgB(L("Exhaust −", "Витяжка −"), "e-") + "," + tgB(L("Exhaust +", "Витяжка +"), "e+"));
     kbRow(kb, tgPrRow());
-    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
-    if (bs.on) kbRow(kb, tgB("💧 Basement", "bs"));
-    kbRow(kb, tgB("🔄 Refresh", "st") + "," + back);
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
+    if (bs.on) kbRow(kb, tgB(L("💧 Basement", "💧 Підвал"), "bs"));
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "st") + "," + back);
   } else if (scr == "b") {
-    t = String("🌬 ByPass cond: ") + (ac.on ? "enabled" : "disabled");
-    if (ac.on) t += "\nState: " + tgAcState();
-    t += String("\nRelay 1: ") + (relayState[AC_RELAY] ? "closed (bypass on)" : "open");
-    t += "\n\nDesired room: " + String(ac.tgt) + " °C";
-    t += "\nOutdoor cooler than room by: ≥ " + String(ac.d) + " °C";
-    t += "\nHysteresis: " + String(ac.hyst) + " °C";
-    t += "\nMin hold time: " + String(ac.hold) + " min";
-    t += "\nAllowed hours: " + (ac.hrs ? tgHm(ac.from) + "–" + tgHm(ac.to) : String("any time"));
-    kbRow(kb, ac.on ? tgB("Disable", "b:off") : tgB("Enable", "b:on"));
-    kbRow(kb, tgB("Desired −", "b:t-") + "," + tgB("Desired +", "b:t+"));
-    kbRow(kb, tgB("Delta −", "b:d-") + "," + tgB("Delta +", "b:d+"));
-    kbRow(kb, tgB("Hysteresis −", "b:h-") + "," + tgB("Hysteresis +", "b:h+"));
-    kbRow(kb, tgB("Hold −5 min", "b:o-") + "," + tgB("Hold +5 min", "b:o+"));
-    kbRow(kb, tgB("⏰ Allowed hours", "bh"));
-    kbRow(kb, tgB("🔄 Refresh", "b") + "," + back);
+    t = String("🌬 ByPass cond: ") + (ac.on ? Lc("enabled", "увімкнено") : Lc("disabled", "вимкнено"));
+    if (ac.on) t += L("\nState: ", "\nСтан: ") + tgAcState();
+    t += L("\nRelay 1: ", "\nРеле 1: ") + (relayState[AC_RELAY] ? Lc("closed (bypass on)", "замкнене (байпас увімк)") : Lc("open", "розімкнене"));
+    t += L("\n\nDesired room: ", "\n\nБажана в кімнаті: ") + String(ac.tgt) + " °C";
+    t += L("\nOutdoor cooler than room by: ≥ ", "\nНадворі холодніше, ніж у кімнаті, на: ≥ ") + String(ac.d) + " °C";
+    t += L("\nHysteresis: ", "\nГістерезис: ") + String(ac.hyst) + " °C";
+    t += L("\nMin hold time: ", "\nМін. час утримання: ") + String(ac.hold) + Lc(" min", " хв");
+    t += L("\nAllowed hours: ", "\nДозволені години: ") + (ac.hrs ? tgHm(ac.from) + "–" + tgHm(ac.to) : L("any time", "будь-коли"));
+    kbRow(kb, ac.on ? tgB(L("Disable", "Вимкнути"), "b:off") : tgB(L("Enable", "Увімкнути"), "b:on"));
+    kbRow(kb, tgB(L("Desired −", "Бажана −"), "b:t-") + "," + tgB(L("Desired +", "Бажана +"), "b:t+"));
+    kbRow(kb, tgB(L("Delta −", "Різниця −"), "b:d-") + "," + tgB(L("Delta +", "Різниця +"), "b:d+"));
+    kbRow(kb, tgB(L("Hysteresis −", "Гістерезис −"), "b:h-") + "," + tgB(L("Hysteresis +", "Гістерезис +"), "b:h+"));
+    kbRow(kb, tgB(L("Hold −5 min", "Утримання −5 хв"), "b:o-") + "," + tgB(L("Hold +5 min", "Утримання +5 хв"), "b:o+"));
+    kbRow(kb, tgB(L("⏰ Allowed hours", "⏰ Дозволені години"), "bh"));
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "b") + "," + back);
     t += tgUpdated();
   } else if (scr == "bh") {
-    t = "⏰ ByPass cond allowed hours\nFrom " + tgHm(ac.from) + " to " + tgHm(ac.to) + (ac.hrs ? String(" (in use)") : String(" (not in use: any time)"));
-    kbRow(kb, tgB("From −1 h", "bh:f-") + "," + tgB("From +1 h", "bh:f+"));
-    kbRow(kb, tgB("To −1 h", "bh:u-") + "," + tgB("To +1 h", "bh:u+"));
-    kbRow(kb, ac.hrs ? tgB("Any time", "bh:x") : tgB("Only these hours", "bh:x"));
+    t = L("⏰ ByPass cond allowed hours\nFrom ", "⏰ Дозволені години ByPass cond\nВід ") + tgHm(ac.from) + Lc(" to ", " до ") + tgHm(ac.to) +
+        (ac.hrs ? L(" (in use)", " (діють)") : L(" (not in use: any time)", " (не діють: будь-коли)"));
+    kbRow(kb, tgB(L("From −1 h", "Від −1 год"), "bh:f-") + "," + tgB(L("From +1 h", "Від +1 год"), "bh:f+"));
+    kbRow(kb, tgB(L("To −1 h", "До −1 год"), "bh:u-") + "," + tgB(L("To +1 h", "До +1 год"), "bh:u+"));
+    kbRow(kb, ac.hrs ? tgB(L("Any time", "Будь-коли"), "bh:x") : tgB(L("Only these hours", "Лише ці години"), "bh:x"));
     kbRow(kb, tgB("« ByPass cond", "b"));
   } else if (scr == "sp") {
-    t = "❄️ Split ACs";
+    t = L("❄️ Split ACs", "❄️ Кондиціонери");
     int n = 0;
     for (int i = 0; i < SPL_MAX; i++) {
       if (!splUsed(i)) continue;
       n++;
-      kbRow(kb, tgB(utf8Cut(String(spl[i].name) + " · " + tgSplLine(i), 60), "sp:" + String(i)));
+      kbRow(kb, tgB(utf8Cut(String(spl[i].name) + " · " + tgSplLine(i), 100), "sp:" + String(i)));
     }
-    t += n ? "\nTap an AC to open its remote." : "\nNo split ACs yet. Add them on the Split ACs tab of the web UI.";
-    kbRow(kb, tgB("🔄 Refresh", "sp") + "," + back);
+    t += n ? L("\nTap an AC to open its remote.", "\nНатисніть на кондиціонер, щоб відкрити пульт.")
+           : L("\nNo split ACs yet. Add them on the Split ACs tab of the web UI.", "\nКондиціонерів ще немає. Додайте їх на вкладці Split ACs веб-інтерфейсу.");
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "sp") + "," + back);
   } else if (scr.startsWith("sp:")) {
     int i = scr.substring(3).toInt();
     const SplitUnit &u = spl[i];
     String c = "sp:" + String(i) + ":";
-    t = String("❄️ ") + u.name + " (relay " + u.relay + ")";
+    t = String("❄️ ") + u.name + Lc(" (relay ", " (реле ") + u.relay + ")";
     t += tgCompTxt(i);
     if (u.kind == 1) {
       if (tgPend[k].ac != i) tgPendInit(k, i);
       const TgPend &p = tgPend[k];
       SplitSt s = p.st; s.on = 1;
-      t += "\nSent: " + splStateTxt(u.st);
-      t += "\nOn / Send sends: " + splStateTxt(s);
-      kbRow(kb, tgB("On", c + "on") + "," + tgB("Off", c + "off"));
-      kbRow(kb, tgB(String("Mode: ") + SPL_MODE[p.st.mode] + " ▸", c + "m") + "," + tgB(String("Fan: ") + SPL_FAN[p.st.fan] + " ▸", c + "f"));
-      kbRow(kb, tgB("Temp −", c + "t-") + "," + tgB(String(p.st.temp) + " °C", c + "x") + "," + tgB("Temp +", c + "t+"));
-      kbRow(kb, tgB(String("Swing: ") + (p.st.swing ? "on" : "off") + " ▸", c + "w") + "," + tgB("📤 Send", c + "go"));
+      t += L("\nSent: ", "\nНадіслано: ") + splStateTxt(u.st);
+      t += L("\nOn / Send sends: ", "\nУвімк / Надіслати надішле: ") + splStateTxt(s);
+      kbRow(kb, tgB(L("On", "Увімк"), c + "on") + "," + tgB(L("Off", "Вимк"), c + "off"));
+      kbRow(kb, tgB(L("Mode: ", "Режим: ") + Lc(SPL_MODE[p.st.mode], SPL_MODE_UK[p.st.mode]) + " ▸", c + "m") + "," +
+                tgB(L("Fan: ", "Вент.: ") + Lc(SPL_FAN[p.st.fan], SPL_FAN_UK[p.st.fan]) + " ▸", c + "f"));
+      kbRow(kb, tgB(L("Temp −", "Темп. −"), c + "t-") + "," + tgB(String(p.st.temp) + " °C", c + "x") + "," + tgB(L("Temp +", "Темп. +"), c + "t+"));
+      kbRow(kb, tgB(L("Swing: ", "Гойдання: ") + (p.st.swing ? Lc("on", "увімк") : Lc("off", "вимк")) + " ▸", c + "w") + "," + tgB(L("📤 Send", "📤 Надіслати"), c + "go"));
     } else if (u.kind == 2) {
-      if (splRun[i].last >= 0) t += String("\nLast sent: \"") + u.cmd[splRun[i].last] + "\"";
+      if (splRun[i].last >= 0) t += L("\nLast sent: \"", "\nОстаннє надіслане: \"") + u.cmd[splRun[i].last] + "\"";
       String row; int inRow = 0;
       for (int j = 0; j < u.nCmd; j++) {
         if (inRow) row += ',';
@@ -1827,48 +1908,55 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
         if (++inRow == 2) { kbRow(kb, row); row = ""; inRow = 0; }
       }
       if (inRow) kbRow(kb, row);
-    } else t += "\nIR not set up. Scan the remote on the Split ACs tab of the web UI.";
+    } else t += L("\nIR not set up. Scan the remote on the Split ACs tab of the web UI.", "\nІЧ не налаштовано. Відскануйте пульт на вкладці Split ACs веб-інтерфейсу.");
     if (u.kind && !splOffCheck(i).length()) {
-      t += splRun[i].offSet ? "\nOff timer: in " + tgDur((splRun[i].offAtMs - millis()) / 1000) : String("\nOff timer: not set");
-      kbRow(kb, tgB("Off in 30 min", c + "o:30") + "," + tgB("1 h", c + "o:60") + "," + tgB("2 h", c + "o:120") + "," + tgB("4 h", c + "o:240"));
-      if (splRun[i].offSet) kbRow(kb, tgB("Cancel off timer", c + "o:0"));
+      t += splRun[i].offSet ? L("\nOff timer: in ", "\nТаймер вимкнення: через ") + tgDur((splRun[i].offAtMs - millis()) / 1000)
+                            : L("\nOff timer: not set", "\nТаймер вимкнення: не задано");
+      kbRow(kb, tgB(L("Off in 30 min", "Вимк через 30 хв"), c + "o:30") + "," + tgB(L("1 h", "1 год"), c + "o:60") + "," +
+                tgB(L("2 h", "2 год"), c + "o:120") + "," + tgB(L("4 h", "4 год"), c + "o:240"));
+      if (splRun[i].offSet) kbRow(kb, tgB(L("Cancel off timer", "Скасувати таймер вимкнення"), c + "o:0"));
     }
-    kbRow(kb, tgB("🔄 Refresh", "sp:" + String(i)) + "," + tgB("« Split ACs", "sp"));
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "sp:" + String(i)) + "," + tgB(L("« Split ACs", "« Кондиціонери"), "sp"));
   } else if (scr == "bs") {
-    t = String("💧 Basement vent: ") + (bs.on ? "enabled" : "disabled (enable it on the Basement tab of the web UI)");
+    t = L("💧 Basement vent: ", "💧 Вентиляція підвалу: ") +
+        (bs.on ? L("enabled", "увімкнено") : L("disabled (enable it on the Basement tab of the web UI)", "вимкнено (увімкніть на вкладці Basement веб-інтерфейсу)"));
     if (bs.on) {
-      t += "\nBasement " + tgBsSen(bsIn);
-      t += "\nOutdoor  " + tgBsSen(bsOut);
-      t += String("\n\nFan: ") + (relayState[BS_RELAY] ? "ON" : "OFF") + " · " + BS_ST[bsSt];
-      if (bsSinceMs) t += " · for " + tgDur((millis() - bsSinceMs) / 1000);
-      t += "\n" + bsWhy;
-      t += "\nToday: " + tgDur(bsDay.sec) + (bs.maxDay ? " (limit " + tgDur(bs.maxDay * 60UL) + ")" : String(""));
-      String m = bsRun ? String("Run") : bs.mode ? String("Off") : String("Auto");
-      t += "\nMode: " + m;
-      kbRow(kb, tgB(m == "Auto" ? "● Auto" : "Auto", "bs:a") + "," + tgB(m == "Off" ? "● Off" : "Off", "bs:o") + "," +
-                tgB((m == "Run" ? "● Run " : "Run ") + String(bs.runMin) + " min", "bs:r"));
+      t += L("\nBasement ", "\nПідвал ") + tgBsSen(bsIn);
+      t += L("\nOutdoor  ", "\nНадворі ") + tgBsSen(bsOut);
+      t += L("\n\nFan: ", "\n\nВентилятор: ") + (relayState[BS_RELAY] ? Lc("ON", "УВІМК") : Lc("OFF", "ВИМК")) + " · " + tgBsSt(bsSt);
+      if (bsSinceMs) t += L(" · for ", " · вже ") + tgDur((millis() - bsSinceMs) / 1000);
+      t += "\n" + (trUk ? bsWhyU : bsWhy);
+      t += L("\nToday: ", "\nСьогодні: ") + tgDur(bsDay.sec) + (bs.maxDay ? L(" (limit ", " (ліміт ") + tgDur(bs.maxDay * 60UL) + ")" : String(""));
+      int m = bsRun ? 2 : bs.mode ? 1 : 0;   // 0 Auto, 1 Off, 2 Run
+      const char *mn[] = {Lc("Auto", "Авто"), Lc("Off", "Вимк"), Lc("Run", "Запуск")};
+      t += L("\nMode: ", "\nРежим: ") + mn[m];
+      kbRow(kb, tgB(String(m == 0 ? "● " : "") + mn[0], "bs:a") + "," + tgB(String(m == 1 ? "● " : "") + mn[1], "bs:o") + "," +
+                tgB(String(m == 2 ? "● " : "") + mn[2] + " " + String(bs.runMin) + Lc(" min", " хв"), "bs:r"));
     }
-    kbRow(kb, tgB("🔄 Refresh", "bs") + "," + back);
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "bs") + "," + back);
     t += tgUpdated();
   } else if (scr == "td" || scr == "wk") {
+    bool uk = trUk;
+    trUk = false;   // the reports are in English only
     t = scr == "td" ? tgReportToday() : tgReportWeek();
-    kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
+    trUk = uk;
+    kbRow(kb, tgB(L("📊 Today", "📊 Сьогодні"), "td") + "," + tgB(L("📅 Week", "📅 Тиждень"), "wk"));
     kbRow(kb, back);
   } else if (scr == "help") {
-    t = TG_HELP;
+    t = trUk ? TG_HELP_UK : TG_HELP;
     kbRow(kb, back);
   } else {   // main menu
-    t = "🏠 HRV controller";
-    if (regOk[R_POWER]) t += unitOn() ? " · 🟢 on" : " · ⚪ off";
-    else if (!linkOk) t += " · ⚠️ no link";
-    t += "\nRoom " + tgTemp(R_RA) + " · Outdoor " + tgTemp(R_FR);
-    if (prs.m) t += String("\n") + (prs.m == 1 ? "🚀 Boost · " + tgDur(prLeft()) + " left" : String("🏖 Away"));
-    kbRow(kb, tgB("📋 Status", "st"));
+    t = L("🏠 HRV controller", "🏠 Контролер рекуператора");
+    if (regOk[R_POWER]) t += unitOn() ? Lc(" · 🟢 on", " · 🟢 увімк") : Lc(" · ⚪ off", " · ⚪ вимк");
+    else if (!linkOk) t += Lc(" · ⚠️ no link", " · ⚠️ немає зв'язку");
+    t += L("\nRoom ", "\nКімната ") + tgTemp(R_RA) + Lc(" · Outdoor ", " · Надворі ") + tgTemp(R_FR);
+    if (prs.m) t += "\n" + (prs.m == 1 ? L("🚀 Boost · ", "🚀 Турбо · ще ") + tgDur(prLeft()) + Lc(" left", "") : L("🏖 Away", "🏖 Нема вдома"));
+    kbRow(kb, tgB(L("📋 Status", "📋 Стан"), "st"));
     kbRow(kb, tgPrRow());
-    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
-    if (bs.on) kbRow(kb, tgB("💧 Basement", "bs"));
-    kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
-    kbRow(kb, tgB("❓ Help", "help"));
+    kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
+    if (bs.on) kbRow(kb, tgB(L("💧 Basement", "💧 Підвал"), "bs"));
+    kbRow(kb, tgB(L("📊 Today", "📊 Сьогодні"), "td") + "," + tgB(L("📅 Week", "📅 Тиждень"), "wk"));
+    kbRow(kb, tgB(L("❓ Help", "❓ Довідка"), "help") + "," + tgB(L("🇺🇦 Українська", "🇬🇧 English"), "lg"));
   }
   if (note.length()) t = (html ? hEsc(note) : note) + "\n\n" + t;
   tgScreenOutH(chat, msgId, utf8Cut(t, 4000), kb, html);
@@ -1876,30 +1964,31 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
 
 // ---- actions (buttons and commands). They return a short result for the button toast or the reply ("" = nothing to say).
 String tgPower(bool on, const String &src) {
-  if (!linkOk) return "No link to the unit";
-  if (!ctlPower(on, src.c_str())) return "Failed: " + mbLastErr;
-  return on ? "Unit switched on" : "Unit switched off";
+  if (!linkOk) return L("No link to the unit", "Немає зв'язку з установкою");
+  if (!ctlPower(on, src.c_str())) return L("Failed: ", "Помилка: ") + mbLastErr;
+  return on ? L("Unit switched on", "Установку увімкнено") : L("Unit switched off", "Установку вимкнено");
 }
 
 String tgSpeed(int s, int e, const String &src) {
-  if (!linkOk) return "No link to the unit";
+  if (!linkOk) return L("No link to the unit", "Немає зв'язку з установкою");
   s = constrain(s, 0, 10); e = constrain(e, 0, 10);
-  if (s == supLvl() && e == exhLvl()) return "Already at supply " + String(s) + " / exhaust " + String(e);
-  if (!ctlSpeeds(s, e, src.c_str())) return "Failed: " + mbLastErr;
-  return "Speed: supply " + String(s) + " / exhaust " + String(e);
+  String v = L("supply ", "приплив ") + String(s) + Lc(" / exhaust ", " / витяжка ") + String(e);
+  if (s == supLvl() && e == exhLvl()) return L("Already at ", "Вже ") + v;
+  if (!ctlSpeeds(s, e, src.c_str())) return L("Failed: ", "Помилка: ") + mbLastErr;
+  return L("Speed: ", "Швидкість: ") + v;
 }
 
 String tgPreset(int m, const String &src) {   // m 1 boost, 2 away, 0 stop
   if (!m) {
-    if (!prs.m) return "No Boost or Away running";
-    if (!linkOk) return "No link to the unit";
+    if (!prs.m) return L("No Boost or Away running", "Турбо чи Нема вдома не працюють");
+    if (!linkOk) return L("No link to the unit", "Немає зв'язку з установкою");
     int was = prs.m;
     prEnd(true, src.c_str());
-    return String(prName(was)) + " stopped, back to " + (prs.pOn ? "ON" : "OFF");
+    return String(tgPrName(was)) + Lc(" stopped, back to ", " зупинено, назад до ") + (prs.pOn ? Lc("ON", "УВІМК") : Lc("OFF", "ВИМК"));
   }
   String e = prStart(m, src.c_str());
-  if (e.length()) return "Failed: " + e;
-  return m == 1 ? "Boost for " + tgDur(pr.bm * 60UL) : String("Away: low speed until stopped");
+  if (e.length()) return L("Failed: ", "Помилка: ") + e;
+  return m == 1 ? L("Boost for ", "Турбо на ") + tgDur(pr.bm * 60UL) : L("Away: low speed until stopped", "Нема вдома: низька швидкість до зупинки");
 }
 
 String tgBypass(const String &d, const String &src) {   // d = "on", "off", "t+", ... "f+", "u-", "x"
@@ -1921,7 +2010,7 @@ String tgBypass(const String &d, const String &src) {   // d = "on", "off", "t+"
   else if (d == "x") a.hrs = !a.hrs;
   else return "";
   String e = acApply(a, src.c_str());
-  return e.length() ? "Not saved: " + e : String("Saved");
+  return e.length() ? L("Not saved: ", "Не збережено: ") + e : L("Saved", "Збережено");
 }
 
 // d = "on", "off", "m", "f", "t+", "t-", "w", "go", "x", "c:<n>", "o:<min>"
@@ -1932,14 +2021,14 @@ String tgSplit(int k, int i, const String &d, const String &src) {
   if (d.startsWith("o:")) {
     uint32_t m = d.substring(2).toInt();
     String e = m ? splOffCheck(i) : String("");
-    if (e.length()) return "Off timer: " + e;
+    if (e.length()) return L("Off timer: ", "Таймер вимкнення: ") + e;
     splOffTimer(i, m * 60, src.c_str());
-    return m ? "Off in " + tgDur(m * 60) : String("Off timer cancelled");
+    return m ? L("Off in ", "Вимкнення через ") + tgDur(m * 60) : L("Off timer cancelled", "Таймер вимкнення скасовано");
   }
   if (d.startsWith("c:")) {
     int c = d.substring(2).toInt();
-    if (u.kind != 2 || c < 0 || c >= u.nCmd) return "No such command";
-    return splSendCmd(i, c, src.c_str()) ? String("Sent \"") + u.cmd[c] + "\"" : String("Recorded command cannot be read");
+    if (u.kind != 2 || c < 0 || c >= u.nCmd) return L("No such command", "Немає такої команди");
+    return splSendCmd(i, c, src.c_str()) ? L("Sent \"", "Надіслано \"") + u.cmd[c] + "\"" : L("Recorded command cannot be read", "Не вдається прочитати записану команду");
   }
   if (u.kind != 1) return "";
   if (d == "m") p.st.mode = (p.st.mode + 1) % 5;
@@ -1950,8 +2039,8 @@ String tgSplit(int k, int i, const String &d, const String &src) {
   else if (d == "on" || d == "go" || d == "off") {
     SplitSt s = d == "off" ? u.st : p.st;
     s.on = d != "off";
-    if (!splSendState(i, s, src.c_str())) return protoName(u.proto) + " cannot build this command";
-    return s.on ? "Sent: " + splStateTxt(s) : String("Sent: off");
+    if (!splSendState(i, s, src.c_str())) return protoName(u.proto) + Lc(" cannot build this command", ": не вдається сформувати цю команду");
+    return L("Sent: ", "Надіслано: ") + splStateTxt(s);
   }
   return "";
 }
@@ -1962,29 +2051,36 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
   bool late = false;
   if (d == "fr") {   // [Filter replaced] under the reminder
     filtReset(src.c_str());
-    tgAnswer(cbId, "Filter hours reset");
-    tgScreenOut(chat, msgId, String("✅ Filter replaced, counting from zero (") + tg.name[k] + ")", "");
+    tgAnswer(cbId, L("Filter hours reset", "Лічильник фільтра скинуто"));
+    tgScreenOut(chat, msgId, L("✅ Filter replaced, counting from zero (", "✅ Фільтр замінено, відлік з нуля (") + tg.name[k] + ")", "");
     return;
+  }
+  if (d == "lg") {   // language of this user
+    bool uk = !trUk;
+    if (!tgSetUk(tgUid, uk)) toast = "Too many users chose Ukrainian / Забагато користувачів з українською";
+    else { trUk = uk; toast = L("Language: English", "Мова: українська"); }
+    scr = "m";
   }
   if (d == "on" || d == "off") { toast = tgPower(d == "on", src); scr = "st"; }
   else if (d == "pb" || d == "pa" || d == "px") { toast = tgPreset(d == "pb" ? 1 : d == "pa" ? 2 : 0, src); scr = "st"; }
   else if (d.length() == 2 && (d[0] == 's' || d[0] == 'e') && (d[1] == '+' || d[1] == '-')) {
     int s = supLvl() >= 0 ? supLvl() : des.sup, e = exhLvl() >= 0 ? exhLvl() : des.exh, st = d[1] == '+' ? 1 : -1;
     if (d[0] == 's') s += st; else e += st;
-    toast = (s < 0 || s > 10 || e < 0 || e > 10) ? String("Already at the limit") : tgSpeed(s, e, src);
+    toast = (s < 0 || s > 10 || e < 0 || e > 10) ? L("Already at the limit", "Вже на межі") : tgSpeed(s, e, src);
     scr = "st";
   } else if (d.startsWith("b:")) { toast = tgBypass(d.substring(2), src); scr = "b"; }
   else if (d.startsWith("bh:")) { toast = tgBypass(d.substring(3), src); scr = "bh"; }
   else if (d.startsWith("bs:")) {
     char c = d.length() > 3 ? d[3] : 0;
     String e = c == 'a' || c == 'o' || c == 'r' ? bsSetMode(c == 'a' ? 0 : c == 'o' ? 1 : 2, 0, src.c_str()) : String("");
-    if (!e.length()) bsTick();   // apply now, so the screen shows the new state
-    toast = e.length() ? "Failed: " + e : c == 'a' ? String("Basement fan: Auto") : c == 'o' ? String("Basement fan: Off") : "Basement fan on for " + String(bs.runMin) + " min";
+    if (!e.length()) { bool uk = trUk; trUk = false; bsTick(); trUk = uk; }   // apply now, so the screen shows the new state (alerts stay English)
+    toast = e.length() ? L("Failed: ", "Помилка: ") + e : c == 'a' ? L("Basement fan: Auto", "Вентилятор підвалу: Авто") : c == 'o' ? L("Basement fan: Off", "Вентилятор підвалу: Вимк")
+          : L("Basement fan on for ", "Вентилятор підвалу увімкнено на ") + String(bs.runMin) + Lc(" min", " хв");
     scr = "bs";
   }
   else if (d.startsWith("sp:")) {
     int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
-    if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = "This AC is not set up any more"; scr = "sp"; }
+    if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = L("This AC is not set up any more", "Цей кондиціонер уже не налаштований"); scr = "sp"; }
     else {
       scr = "sp:" + String(i);
       if (c < 0) tgPendInit(k, i);   // opening the remote starts from the last sent state
@@ -2017,14 +2113,20 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   if (at > 0) cmd = cmd.substring(0, at);
   cmd.toLowerCase();
   int64_t chat = tg.chat[k];
-  if (cmd == "/start") tgShow(k, chat, 0, "m", String("Hi ") + tg.name[k] + "!");
+  if (cmd == "/start") tgShow(k, chat, 0, "m", L("Hi ", "Привіт, ") + tg.name[k] + "!");
+  else if (cmd == "/lang") {
+    bool uk = !trUk;
+    if (!tgSetUk(tgUid, uk)) tgShow(k, chat, 0, "m", "Too many users chose Ukrainian / Забагато користувачів з українською");
+    else { trUk = uk; tgShow(k, chat, 0, "m", L("Language: English", "Мова: українська")); }
+  }
   else if (cmd == "/menu") tgShow(k, chat, 0, "m", "");
   else if (cmd == "/status") tgShow(k, chat, 0, "st", "");
   else if (cmd == "/on" || cmd == "/off") tgShow(k, chat, 0, "st", tgPower(cmd == "/on", src));
   else if (cmd == "/speed") {
     int s = -1, e = -1;
     if (sscanf(arg.c_str(), "%d %d", &s, &e) < 1 || s < 0 || s > 10 || (e != -1 && (e < 0 || e > 10)))
-      tgShow(k, chat, 0, "st", "Use /speed 5 (both fans) or /speed 5 4 (supply, exhaust), levels 0–10.");
+      tgShow(k, chat, 0, "st", L("Use /speed 5 (both fans) or /speed 5 4 (supply, exhaust), levels 0–10.",
+                                 "Пишіть /speed 5 (обидва вентилятори) або /speed 5 4 (приплив, витяжка), рівні 0–10."));
     else tgShow(k, chat, 0, "st", tgSpeed(s, e < 0 ? s : e, src));
   }
   else if (cmd == "/boost") tgShow(k, chat, 0, "st", tgPreset(1, src));
@@ -2036,7 +2138,7 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
   else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
   else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
-  else tgShow(k, chat, 0, "m", "Use the buttons below or the Menu button.");
+  else tgShow(k, chat, 0, "m", L("Use the buttons below or the Menu button.", "Користуйтеся кнопками нижче або кнопкою Menu."));
 }
 
 void tgUpdate(const String &r, int u) {
@@ -2053,11 +2155,15 @@ void tgUpdate(const String &r, int u) {
     return;
   }
   tgActiveMs = millis();
+  // the user who wrote or pressed the button (a callback's message is the bot's own), for the language
+  tgUid = jInt(r, jKey(r, jKey(r, cq >= 0 ? cq : m, "from"), "id"));
+  trUk = tgIsUk(tgUid);
   if (cq >= 0) tgCallback(k, chat, (int32_t)jInt(r, jKey(r, m, "message_id")), jStr(r, jKey(r, cq, "id")), jStr(r, jKey(r, cq, "data")));
   else {
     String text = jStr(r, jKey(r, m, "text"));
     if (text.length()) tgCommand(k, text);
   }
+  trUk = false; tgUid = 0;
 }
 
 void tgGetUpdates() {
@@ -2904,8 +3010,8 @@ void bsRelay(bool on, const char *src) {
   addLog("%s: relay 8 %s", src, on ? "closed (basement fan on)" : "open (basement fan off)");
 }
 
-void bsStop(uint8_t st, const String &why, const char *src) {
-  bsSt = st; bsWhy = why;
+void bsStop(uint8_t st, const String &why, const String &whyU, const char *src) {
+  bsSt = st; bsWhy = why; bsWhyU = whyU;
   bsRelay(false, src);
 }
 
@@ -2928,11 +3034,12 @@ void bsCount(uint32_t dtMs) {
 }
 
 void bsEval() {
-  if (!bs.on) { if (bsSt) bsStop(0, "disabled", "Basement vent disabled"); return; }
+  if (!bs.on) { if (bsSt) bsStop(0, "disabled", "вимкнено", "Basement vent disabled"); return; }
   if (bsRun) {
     int32_t left = (int32_t)(bsRunEndMs - millis());
     if (left > 0) {
-      bsSt = 7; bsWhy = "manual run, " + String((left + 59999) / 60000) + " min left";
+      String m = String((left + 59999) / 60000);
+      bsSt = 7; bsWhy = "manual run, " + m + " min left"; bsWhyU = "ручний запуск, ще " + m + " хв";
       bsRelay(true, "Basement vent (manual run)");
       return;
     }
@@ -2940,31 +3047,33 @@ void bsEval() {
     bsSwitchMs = 0;   // back to Auto: no hold time after a manual run
     addLog("Basement vent: manual run ended");
   }
-  if (bs.mode == 1) { bsStop(1, "switched off by hand", "Basement vent off"); return; }
+  if (bs.mode == 1) { bsStop(1, "switched off by hand", "вимкнено вручну", "Basement vent off"); return; }
   if (!bsOk(bsIn) || !bsOk(bsOut)) {
     String w = !bsOk(bsIn) ? "basement sensor: " + bsIn.err : "outdoor sensor: " + bsOut.err;
-    bsStop(6, w, "Basement vent: sensor error"); return;
+    String wu = !bsOk(bsIn) ? "датчик підвалу: " + bsIn.err : "вуличний датчик: " + bsOut.err;
+    bsStop(6, w, wu, "Basement vent: sensor error"); return;
   }
-  if (bs.hrs && !timeValid()) { bsStop(6, "time not synced (allowed hours are set)", "Basement vent"); return; }
+  if (bs.hrs && !timeValid()) { bsStop(6, "time not synced (allowed hours are set)", "час не синхронізовано (задано дозволені години)", "Basement vent"); return; }
   if (!bsInHours()) {
-    char b[60];
+    char b[60], bu[100];
     snprintf(b, sizeof b, "outside allowed hours %02d:%02d–%02d:%02d", bs.from / 60, bs.from % 60, bs.to / 60, bs.to % 60);
-    bsStop(6, b, "Basement vent: end of allowed hours"); return;
+    snprintf(bu, sizeof bu, "поза дозволеними годинами %02d:%02d–%02d:%02d", bs.from / 60, bs.from % 60, bs.to / 60, bs.to % 60);
+    bsStop(6, b, bu, "Basement vent: end of allowed hours"); return;
   }
   bool running = relayState[BS_RELAY];
   if (bs.maxDay && bsDay.sec >= bs.maxDay * 60UL) {
     if (running && bsn.evLim && !tnOpen[TN_BSLIM])
       tnAlert(TN_BSLIM, "⏱ Basement fan stopped at its daily limit of " + tgDur(bs.maxDay * 60UL) + ", it was " + BS_ST[bsSt] + ": " + bsWhy);
-    bsStop(6, "ran " + String(bsDay.sec / 60) + " min today, limit " + String(bs.maxDay) + " min", "Basement vent: daily limit"); return;
+    bsStop(6, "ran " + String(bsDay.sec / 60) + " min today, limit " + String(bs.maxDay) + " min",
+           "сьогодні працював " + String(bsDay.sec / 60) + " хв, ліміт " + String(bs.maxDay) + " хв", "Basement vent: daily limit"); return;
   }
   float ti = bsIn.t, hi = bsIn.rh, to = bsOut.t, ho = bsOut.rh;
   float ai = absHum(ti, hi), ao = absHum(to, ho);
   float h = bs.tHyst;
   uint8_t cur = running ? bsSt : 0;   // goal that runs now (keep thresholds apply to it)
-  char why[150];
+  char why[150], whyU[240];
   uint8_t want = 0;
-  const char *blk = nullptr;
-  if (to < bs.toMin - (running ? h : 0)) blk = "outdoor too cold";
+  bool blk = to < bs.toMin - (running ? h : 0);   // outdoor too cold
   // drying
   bool dKeep = cur == 3;
   bool dRh = hi > bs.rhTgt - (dKeep ? bs.rhHyst : 0);
@@ -2978,25 +3087,32 @@ void bsEval() {
   else if (bs.dry && dRh && dAh && dRange) want = 3;
   else if (bs.temp && cool && moist) want = 4;
   else if (bs.temp && warm && moist) want = 5;
-  if (want == 3) snprintf(why, sizeof why, "RH %.0f %% > %d %% · AH %.1f, outdoor %.1f g/m³", hi, bs.rhTgt, ai, ao);
-  else if (want == 4) snprintf(why, sizeof why, "basement %.1f °C > %d °C · outdoor %.1f °C", ti, bs.tHi, to);
-  else if (want == 5) snprintf(why, sizeof why, "basement %.1f °C < %d °C · outdoor %.1f °C", ti, bs.tLo, to);
-  else if (blk) snprintf(why, sizeof why, "%s (%.1f °C, min %d °C)", blk, to, bs.toMin);
-  else if (bs.dry && dRh && !dAh) snprintf(why, sizeof why, "RH %.0f %% · outdoor air too humid (AH %.1f, basement %.1f g/m³)", hi, ao, ai);
-  else if (bs.dry && dRh && !dRange) snprintf(why, sizeof why, "RH %.0f %% · outdoor air would take the basement out of %d–%d °C", hi, bs.tLo, bs.tHi);
-  else if (bs.temp && (cool || warm) && !moist) snprintf(why, sizeof why, "basement %.1f °C · outdoor air too humid (AH %.1f, basement %.1f g/m³)", ti, ao, ai);
-  else snprintf(why, sizeof why, "RH %.0f %%, %.1f °C · nothing to do", hi, ti);
+#define BS_WHY(en, uk, ...) do { snprintf(why, sizeof why, en, __VA_ARGS__); snprintf(whyU, sizeof whyU, uk, __VA_ARGS__); } while (0)
+  if (want == 3) BS_WHY("RH %.0f %% > %d %% · AH %.1f, outdoor %.1f g/m³", "RH %.0f %% > %d %% · AH %.1f, надворі %.1f г/м³", hi, bs.rhTgt, ai, ao);
+  else if (want == 4) BS_WHY("basement %.1f °C > %d °C · outdoor %.1f °C", "підвал %.1f °C > %d °C · надворі %.1f °C", ti, bs.tHi, to);
+  else if (want == 5) BS_WHY("basement %.1f °C < %d °C · outdoor %.1f °C", "підвал %.1f °C < %d °C · надворі %.1f °C", ti, bs.tLo, to);
+  else if (blk) BS_WHY("outdoor too cold (%.1f °C, min %d °C)", "надворі занадто холодно (%.1f °C, мін. %d °C)", to, bs.toMin);
+  else if (bs.dry && dRh && !dAh)
+    BS_WHY("RH %.0f %% · outdoor air too humid (AH %.1f, basement %.1f g/m³)", "RH %.0f %% · надворі занадто волого (AH %.1f, підвал %.1f г/м³)", hi, ao, ai);
+  else if (bs.dry && dRh && !dRange)
+    BS_WHY("RH %.0f %% · outdoor air would take the basement out of %d–%d °C", "RH %.0f %% · вуличне повітря виведе підвал за межі %d–%d °C", hi, bs.tLo, bs.tHi);
+  else if (bs.temp && (cool || warm) && !moist)
+    BS_WHY("basement %.1f °C · outdoor air too humid (AH %.1f, basement %.1f g/m³)", "підвал %.1f °C · надворі занадто волого (AH %.1f, підвал %.1f г/м³)", ti, ao, ai);
+  else BS_WHY("RH %.0f %%, %.1f °C · nothing to do", "RH %.0f %%, %.1f °C · немає чого робити", hi, ti);
+#undef BS_WHY
   bool need = want != 0;
   uint32_t holdMs = bs.hold * 60000UL;
   if (need != running && bsSwitchMs && millis() - bsSwitchMs < holdMs) {
     if (!running) bsSt = blk ? 6 : 2;
-    bsWhy = String(why) + " · min hold time, can switch in " + String((holdMs - (millis() - bsSwitchMs) + 59999) / 60000) + " min";
+    String m = String((holdMs - (millis() - bsSwitchMs) + 59999) / 60000);
+    bsWhy = String(why) + " · min hold time, can switch in " + m + " min";
+    bsWhyU = String(whyU) + " · мін. час утримання, перемкне через " + m + " хв";
     return;
   }
   bsRelay(need, "Basement vent");
   bool wanted = blk || (bs.dry && dRh) || (bs.temp && (cool || warm));   // something to do, but a guard holds it
   bsSt = need ? want : wanted ? 6 : 2;
-  bsWhy = why;
+  bsWhy = why; bsWhyU = whyU;
 }
 
 // ---- history: one record per 5 minutes while enabled and the time is valid
@@ -3194,7 +3310,7 @@ String bsApply(BsCfg b, const char *src) {
 
 // mode: 0 auto, 1 off, 2 run for min minutes. Returns an error text, empty when done.
 String bsSetMode(int m, int mins, const char *src) {
-  if (!bs.on) return "the basement vent is disabled";
+  if (!bs.on) return L("the basement vent is disabled", "вентиляцію підвалу вимкнено");
   if (m == 2) {
     mins = constrain(mins > 0 ? mins : bs.runMin, 1, 480);
     bsRun = true; bsRunEndMs = millis() + mins * 60000UL;
