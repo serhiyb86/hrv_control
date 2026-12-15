@@ -181,7 +181,7 @@ typedef TgCfgT<TG_CHATS> TgCfg;
 typedef TgCfgT<3> TgCfg1;          // layout of "TG01", only read for the migration
 // Outgoing request. kind 0 sendMessage, 1 editMessageText (msgId), 2 answerCallbackQuery (cbId, text = toast),
 // 3 setMyCommands (text = JSON body). kb = inline keyboard rows (JSON array), empty for none.
-struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; bool html = false; };   // html: parse_mode HTML
+struct TgMsg { int64_t chat; int32_t msgId; uint8_t kind; String text, kb, cbId; bool html = false; uint32_t dueMs = 0; };   // html: parse_mode HTML; dueMs: not before (millis, 0 = now)
 struct TgPend { int8_t ac; SplitSt st; };   // split AC remote being edited in a chat (kind 1), sent with [Send]
 // Notification extras, own NVS key "tn" so the "tg" blob stays as it is. al / rp: bit i = chat slot i gets
 // the alerts / the daily summary. No "tn" key yet (older firmware): every chat gets both.
@@ -335,6 +335,7 @@ IRrecv irrecv(IR_RX_PIN, 1024, 50, true);   // big buffer and 50 ms gap: AC fram
 decode_results irRes;
 SplitUnit spl[SPL_MAX];
 SplitRun splRun[SPL_MAX];
+uint8_t splFb = 0;   // bit i = AC slot i has compressor feedback on input X<relay> (NVS key "splfb")
 uint8_t scanSt = 0;                          // 0 idle, 1 listening, 2 got a signal, 3 nothing received
 uint32_t scanMs = 0;
 const uint32_t SCAN_MS = 15000;
@@ -1093,7 +1094,19 @@ void splLoad() {
     for (int c = 0; c < SPL_MAX_CMD; c++) u.cmd[c][SPL_STR - 1] = 0;
     if (u.offCmd >= u.nCmd) u.offCmd = -1;
   }
+  splFb = prefs.getUChar("splfb", 0);
 }
+
+// Compressor feedback: a relay on the compressor's 220 V closes input X<relay> (pin low = running).
+// Raw contact state, a Debug channel's invert setting does not apply. -1 = input expander not answering.
+bool splHasFb(int i) { return splUsed(i) && (splFb >> i & 1); }
+int splComp(int i) {
+  if (!dbgInOk) return -1;
+  int x = spl[i].relay - 1;
+  return dbgX[x] ^ (dbg.ch[x].used ? dbg.ch[x].inv : 0);
+}
+uint32_t splCompSec(int i) { return (millis() - dbgChgMs[spl[i].relay - 1]) / 1000; }
+void splFbSave() { prefs.putUChar("splfb", splFb); }
 
 void splDirty(int i) { splRun[i].dirty = true; splRun[i].dirtyMs = millis(); }
 
@@ -1563,7 +1576,15 @@ String tgSplLine(int i) {
            : u.kind == 2 ? (splRun[i].last >= 0 ? String("last \"") + u.cmd[splRun[i].last] + "\"" : String("—"))
            : String("IR not set up");
   if (splRun[i].offSet) s += " · off in " + tgDur((splRun[i].offAtMs - millis()) / 1000);
+  if (splHasFb(i)) { int c = splComp(i); s += c < 0 ? " · compressor ?" : c ? " · 🌀" : " · ⏸"; }
   return s;
+}
+
+String tgCompTxt(int i) {   // "" without compressor feedback
+  if (!splHasFb(i)) return "";
+  int c = splComp(i);
+  if (c < 0) return "\nCompressor: ⚠️ input X" + String(spl[i].relay) + " not readable";
+  return String("\nCompressor: ") + (c ? "🌀 running" : "⏸ stopped") + " · " + tgDur(splCompSec(i));
 }
 
 String tgUpdated() {
@@ -1786,6 +1807,7 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     const SplitUnit &u = spl[i];
     String c = "sp:" + String(i) + ":";
     t = String("❄️ ") + u.name + " (relay " + u.relay + ")";
+    t += tgCompTxt(i);
     if (u.kind == 1) {
       if (tgPend[k].ac != i) tgPendInit(k, i);
       const TgPend &p = tgPend[k];
@@ -1936,7 +1958,8 @@ String tgSplit(int k, int i, const String &d, const String &src) {
 
 // ---- incoming
 void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const String &d) {
-  String src = String("TG ") + tg.name[k], toast, scr = d;
+  String src = String("TG ") + tg.name[k], toast, scr = d, note;
+  bool late = false;
   if (d == "fr") {   // [Filter replaced] under the reminder
     filtReset(src.c_str());
     tgAnswer(cbId, "Filter hours reset");
@@ -1965,11 +1988,21 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
     else {
       scr = "sp:" + String(i);
       if (c < 0) tgPendInit(k, i);   // opening the remote starts from the last sent state
-      else toast = tgSplit(k, i, d.substring(c + 1), src);
+      else {
+        uint32_t tx = splRun[i].txMs; bool was = splRun[i].tx;
+        toast = tgSplit(k, i, d.substring(c + 1), src);
+        if (splRun[i].tx && (!was || splRun[i].txMs != tx)) {   // an IR command went out: keep it in the message
+          note = "📤 " + toast;
+          if (timeValid()) { struct tm tm; localTm(nowT(), tm); char b[16]; snprintf(b, sizeof b, " · %02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec); note += b; }
+          late = true;
+        }
+      }
     }
   }
   tgAnswer(cbId, toast);
-  tgShow(k, chat, msgId, scr, "");
+  tgShow(k, chat, msgId, scr, note);
+  // after an IR send the message changes 1.5 s later, so the toast stays readable first
+  if (late && tgQLen) tgQ[(tgQHead + tgQLen - 1) % TG_QN].dueMs = millis() + 1500;
 }
 
 void tgCommand(int k, const String &text) {   // k = index of the allowed chat
@@ -2064,7 +2097,7 @@ void tgTick() {
   if ((int32_t)(now - tgNextMs) < 0 || pollNow) return;   // backing off, or a Modbus poll / write goes first
   if (!ETH.linkUp() || !ETH.hasIP()) return;
   if (tgCmdsDue) { tgCmdsDue = false; tgRegisterCommands(); }
-  if (tgQLen) { tgSendNext(); return; }                  // one request per pass
+  if (tgQLen && (!tgQ[tgQHead].dueMs || (int32_t)(now - tgQ[tgQHead].dueMs) >= 0)) { tgSendNext(); return; }   // one request per pass
   // poll every second for a minute after the last message or button press, so buttons answer quickly
   uint32_t every = tgActiveMs && now - tgActiveMs < 60000 ? 1000 : tg.poll * 1000UL;
   if (now - tgPollMs >= every) { tgPollMs = now; tgGetUpdates(); }
@@ -2714,6 +2747,8 @@ void dbgInTick(uint32_t ms) {
     if (++dbgPend[i] < 2) continue;  // debounce: 2 equal reads
     dbgX[i] = r[i]; dbgPend[i] = 0; dbgChgMs[i] = ms;
     dbgEdge(i, r[i]);
+    for (int a = 0; a < SPL_MAX; a++)
+      if (splHasFb(a) && spl[a].relay == i + 1) addLog("Split AC %s: compressor %s (X%d)", spl[a].name, splComp(a) ? "started" : "stopped", i + 1);
   }
 }
 
@@ -3765,6 +3800,10 @@ void handleSplitGet() {
     long in = r.offSet ? max(0L, (long)(int32_t)(r.offAtMs - millis()) / 1000) : -1L;
     j += ",\"offIn\":"; j += in;
     j += ",\"offT\":"; j += in >= 0 && timeValid() ? (unsigned long)(nowT() + in) : 0UL;
+    bool fb = splFb >> i & 1; int c = fb ? splComp(i) : -1;
+    j += ",\"fb\":"; j += fb ? 1 : 0;
+    j += ",\"comp\":"; if (c < 0) j += "null"; else j += c;
+    j += ",\"compS\":"; j += c < 0 ? -1L : (long)splCompSec(i);
     j += '}';
   }
   j += "]}";
@@ -3802,8 +3841,13 @@ void handleSplitCfg() {
     u.offCmd = u.kind == 2 && c >= 0 && c < u.nCmd ? c : -1;
     if (u.offCmd < 0) splRun[id].offSet = false;
   }
+  if (server.hasArg("fb") || add) {
+    uint8_t f = server.arg("fb").toInt() ? (splFb | 1 << id) : (splFb & ~(1 << id));
+    if (f != splFb) { splFb = f; splFbSave(); }
+  }
   splSave(id);
-  addLog("Split AC %s: %s (relay %d)", add ? "added" : "saved", u.name, relay);
+  String fbTxt = splFb >> id & 1 ? ", compressor feedback on X" + String(relay) : String("");
+  addLog("Split AC %s: %s (relay %d%s)", add ? "added" : "saved", u.name, relay, fbTxt.c_str());
   sendJson("{\"ok\":true,\"id\":" + String(id) + "}");
 }
 
@@ -3815,6 +3859,7 @@ void handleSplitDel() {
   memset(&spl[i], 0, sizeof(SplitUnit));
   splRun[i] = {0, 0, 0, -1, false, false, false};
   splSave(i);
+  if (splFb >> i & 1) { splFb &= ~(1 << i); splFbSave(); }
   sendOk();
 }
 

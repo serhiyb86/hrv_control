@@ -121,6 +121,12 @@ input[type=number]{width:80px}
 .seg button.on{background:var(--acc);color:#fff}
 .seg button:disabled{opacity:.45;cursor:default}
 .pwr.sm{width:56px;height:56px;font-size:24px}
+.comp{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--mut)}
+.comp svg{width:26px;height:26px;flex:none;color:#b0b8c0}
+.comp.run{color:var(--ink)}
+.comp.run svg{color:#1f78c8;animation:spin 1s linear infinite}
+.comp.sm svg{width:18px;height:18px}
+@keyframes spin{to{transform:rotate(360deg)}}
 details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center;z-index:10}
 .modal.on{display:flex}
@@ -249,7 +255,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 <!-- ================= SPLIT ACs (IR) ================= -->
 <section class="tab" id="splits">
   <div class="note">Each air conditioner has its own IR LED, wired through one board relay. To send, the controller closes that relay, sends the command on the IR output and opens the relay again.
-    IR is one-way: the controller shows the last command it sent. Changes made with the handheld remote are not seen; use <b>Send again</b> to bring an AC back to the shown state.</div>
+    IR is one-way: the controller shows the last command it sent. Changes made with the handheld remote are not seen; use <b>Send again</b> to bring an AC back to the shown state.
+    Compressor feedback (Settings of each AC): a relay on the compressor's 220 V closes input X<i>n</i> (n = the AC's relay), so the card shows whether the compressor really runs.</div>
   <div class="grid" id="splGrid"></div>
   <div class="row" style="margin-top:12px"><button class="btn" id="splAddBtn" onclick="splAdd()">+ Add air conditioner</button> <span class="mut" id="splFree"></span></div>
 </section>
@@ -629,7 +636,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
           protocol ACs: On / Off · Mode · Temp − / + · Fan · Swing · Send<br>
           recorded commands: one button per command<br>
-          off timer: 30 min · 1 h · 2 h · 4 h · Cancel</td></tr>
+          off timer: 30 min · 1 h · 2 h · 4 h · Cancel<br>
+          with compressor feedback on: 🌀 compressor running / ⏸ stopped, and for how long. After a button the message shows what was sent and when</td></tr>
         <tr><td><code>/boost</code> · <code>/away</code> · <code>/stop</code></td><td>Boost (high speed for a while, then back) or Away (low speed until stopped); /stop goes back to the state before. Also as buttons under /status</td></tr>
         <tr><td><code>/today</code> · <code>/week</code></td><td>Energy report for today so far (with min / avg / max temperatures), or a table with one row per day for the last 7 days</td></tr>
         <tr><td><code>/help</code></td><td>This list</td></tr>
@@ -1028,11 +1036,19 @@ async function loadSplits(){const j=await get('/api/split');if(j&&j.list){SPL=j;
 function splTxt(u){if(!u.kind)return'IR not set up';
   if(u.kind==2)return u.last?'last sent: '+u.last:'nothing sent yet';
   const s=u.st;return s.on?`${SPL_MODE[s.mode]}${s.mode==4?'':' '+s.temp+' °C'} · fan ${SPL_FAN[s.fan].toLowerCase()}${s.swing?' · swing':''}`:'Off'}
+// compressor feedback (input X<relay>): spinning fan while the compressor runs
+const SPL_FAN_SVG='<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="2.3"/>'+[0,120,240].map(a=>`<path transform="rotate(${a} 12 12)" d="M12.6 9.8C11.9 6.6 12.8 3.2 15.9 2.3c2.5-.7 3.7 1.9 2.2 3.8-1.4 1.7-3.3 2.9-5.5 3.7z"/>`).join('')+'</svg>';
+function splComp(u,sm){if(!u.fb)return'';const c=sm?' sm':'';
+  if(u.comp==null)return`<span class="comp${c}" title="Input X${u.relay} cannot be read (input expander not answering)">${SPL_FAN_SVG}${sm?'':'<span class="errtxt">Compressor: input X'+u.relay+' not readable</span>'}</span>`;
+  const t=u.compS>=0?' · '+dur(u.compS):'';
+  if(sm)return`<span class="comp${c}${u.comp?' run':''}" title="Compressor ${u.comp?'running':'stopped'}${t} (input X${u.relay})">${SPL_FAN_SVG}</span>`;
+  const odd=u.kind==1&&!u.st.on&&u.comp?' <span class="flag warn">running although Off was sent — changed with the remote?</span>':'';
+  return`<span class="comp${u.comp?' run':''}" title="Input X${u.relay}">${SPL_FAN_SVG}<span>${u.comp?'<b>Compressor running</b>':'Compressor stopped'}<span class="mut">${t}</span>${odd}</span></span>`}
 function splRelayOpts(cur){const r=[...SPL.free,...(cur?[cur]:[])].sort((a,b)=>a-b);
   return r.map(x=>`<option value="${x}" ${x==cur?'selected':''}>Relay ${x}</option>`).join('')}
 function renderSplits(){if(!SPL)return;
   // dashboard card
-  $('splDash').innerHTML=SPL.list.length?SPL.list.map(u=>`<tr><td><b>${esc(u.name)}</b></td><td class="mut">${esc(splTxt(u))}${u.offIn>=0?(u.offT?' · off at '+splOffAt(u):' · off timer set'):''}</td><td style="text-align:right">`+
+  $('splDash').innerHTML=SPL.list.length?SPL.list.map(u=>`<tr><td><b>${esc(u.name)}</b></td><td class="mut">${esc(splTxt(u))}${u.offIn>=0?(u.offT?' · off at '+splOffAt(u):' · off timer set'):''}</td><td style="text-align:right;white-space:nowrap">`+splComp(u,true)+' '+
     (u.kind==1?`<label class="switch" title="On / off"><input type="checkbox" ${u.st.on?'checked':''} onchange="splPower(${u.id})"><span class="slider"></span></label>`:'')+
     `</td></tr>`).join(''):'<tr><td class="mut">No air conditioners added yet.</td></tr>';
   // tab: keep a settings panel the user is typing in
@@ -1053,6 +1069,7 @@ function splCard(u){const id=u.id,s=u.st,on=u.kind==1&&!!s.on,dis=on?'':'disable
       `<div class="row">Fan <select ${dis} onchange="splSet(${id},'fan',+this.value)">${SPL_FAN.map((f,i)=>`<option value="${i}" ${s.fan==i?'selected':''}>${f}</option>`).join('')}</select>`+
       `<label><input type="checkbox" ${dis} ${s.swing?'checked':''} onchange="splSet(${id},'swing',this.checked?1:0)"> Swing</label></div>`}
   else h+=`<div class="row">${u.cmds.map((c,i)=>`<button class="btn ${u.last==c?'pri':''}" onclick="splCmd(${id},${i})">${esc(c)}</button>`).join('')||'<span class="mut">No commands recorded yet.</span>'}</div>`;
+  if(u.fb)h+=`<div class="row" style="margin-top:10px">${splComp(u)}</div>`;
   if(u.kind==1&&on||u.kind==2&&u.offCmd>=0)h+=splOffRow(u);
   if(u.kind)h+=`<div class="row mut">Last sent: ${u.ago<0?'never':dur(u.ago)+' ago'}`+
     (u.kind==1?` <button class="btn" onclick="splSend(${id})" title="Send the shown state again, e.g. after the AC was changed with its own remote">Send again</button>`:'')+`</div>`;
@@ -1063,6 +1080,7 @@ function splCard(u){const id=u.id,s=u.st,on=u.kind==1&&!!s.on,dis=on?'':'disable
   h+=`<details ${SPL_OPEN[id]?'open':''} ontoggle="SPL_OPEN[${id}]=this.open"><summary>Settings</summary>`+
     `<table style="margin-top:6px"><tr><td>Name</td><td><input type="text" id="splN${id}" value="${esc(u.name)}" maxlength="23" style="width:100%"></td></tr>`+
     `<tr><td>Relay</td><td><select id="splR${id}">${splRelayOpts(u.relay)}</select></td></tr>`+
+    `<tr><td>Compressor</td><td><label><input type="checkbox" id="splF${id}" ${u.fb?'checked':''}> Feedback on input X${u.relay}</label> <span class="mut">— contact closed = compressor running (relay on the compressor's 220 V)</span></td></tr>`+
     `<tr><td>IR</td><td>${ir}</td></tr>`+
     (u.kind==2?`<tr><td>Off command</td><td><select id="splOC${id}"><option value="-1">none (no off timer)</option>${u.cmds.map((c,i)=>`<option value="${i}" ${u.offCmd==i?'selected':''}>${esc(c)}</option>`).join('')}</select></td></tr>`:'')+`</table>`;
   if(u.kind==2)h+=`<table style="margin-top:6px"><tr><th>Recorded command</th><th></th></tr>`+u.cmds.map((c,i)=>`<tr><td>${esc(c)}</td><td style="text-align:right;white-space:nowrap">`+
@@ -1094,7 +1112,7 @@ function splPower(id){const u=splU(id);if(!u)return;u.st.on=u.st.on?0:1;clearTim
 async function splSend(id){const u=splU(id);if(!u)return;done(await call('/api/split/send',{id,...u.st}));await loadSplits()}
 async function splCmd(id,i){const u=splU(id);done(await call('/api/split/send',{id,cmd:i}),`${u.name}: “${u.cmds[i]}” sent`);await loadSplits()}
 async function splCmdDel(id,i){const u=splU(id);if(!confirm(`Delete the recorded command “${u.cmds[i]}”?`))return;done(await call('/api/split/cmddel',{id,cmd:i}));await loadSplits()}
-async function splSave(id){if(done(await call('/api/split/cfg',{id,name:$('splN'+id).value,relay:$('splR'+id).value,...($('splOC'+id)?{offCmd:$('splOC'+id).value}:{})}),'Saved')){document.activeElement?.blur();await loadSplits()}}
+async function splSave(id){if(done(await call('/api/split/cfg',{id,name:$('splN'+id).value,relay:$('splR'+id).value,fb:$('splF'+id).checked?1:0,...($('splOC'+id)?{offCmd:$('splOC'+id).value}:{})}),'Saved')){document.activeElement?.blur();await loadSplits()}}
 async function splAdd(){const r=SPL.free[0],n=SPL.list.length+1;
   const j=await call('/api/split/cfg',{id:-1,name:'Air conditioner '+n,relay:r});
   if(done(j,`Added on relay ${r} — set the name and scan the remote`)){SPL_OPEN[j.id]=true;await loadSplits()}}
@@ -1130,7 +1148,9 @@ function renderScan(j){const u=splU(SCAN.id);if(!u)return;
 async function scanUse(){const id=SCAN.id;if(done(await call('/api/ir/use',{id}),'IR protocol set')){SPL_OPEN[id]=false;splScanClose();await loadSplits()}}
 async function scanLearn(){const id=SCAN.id,n=$('scCmd').value.trim();if(!n){toast('Enter a command name');$('scCmd').focus();return}
   if(done(await call('/api/ir/learn',{id,name:n}),`Command “${n}” saved`)){splScanClose();await loadSplits()}}
-setInterval(()=>{if((TAB=='splits'||TAB=='dash')&&!document.hidden&&SCAN.id<0)loadSplits()},30000);
+// every 30 s; every 5 s while an AC has compressor feedback
+let SPL_POLL=0;setInterval(()=>{const fb=SPL&&SPL.list.some(u=>u.fb);if(++SPL_POLL<(fb?1:6))return;SPL_POLL=0;
+  if((TAB=='splits'||TAB=='dash')&&!document.hidden&&SCAN.id<0)loadSplits()},5000);
 
 // ---------- config load ----------
 async function loadConfig(){
