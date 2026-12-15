@@ -66,6 +66,15 @@ With `boards.local.txt` in place, `--build-property ...` can be left out. Close 
 
 Up to 10 chats (people or groups) can be allowed. Only the listed chats get answers; everyone else is ignored.
 
+# Basement vent sensors
+The basement vent (issue #12) switches the basement fan on **relay 8** and reads two RS485 temperature / humidity sensors (XY-MD02 / SHT20 type) on the same A/B pair as the HRV unit:
+
+- basement sensor: Modbus address **1**, outdoor sensor: address **2** (any free address works; both can be changed in the basement settings). The HRV keeps 14.
+- both must run at the HRV's line settings, **4800 8N1**. Most sensors ship at 9600, so set them once from a PC with a USB-RS485 adapter (e.g. QModMaster or Modbus Poll): on most XY-MD02 holding register `0x0101` = address and `0x0102` = baud rate code. The codes differ between versions, so use the seller's sheet. Power-cycle the sensor afterwards. Check before buying that the model offers 4800.
+- the firmware only reads: function 04, register 1 = temperature x10, register 2 = humidity x10 (function and first register can be changed if a sensor differs).
+
+Put the basement sensor away from the inlet and off cold walls, the outdoor one in the shade and away from the fan outlet.
+
 # Remote access (from outside the home network)
 The web UI has no login and no HTTPS. Anyone who reaches it can switch the unit, change the timer and rules, toggle the relays and write raw Modbus registers (`/api/raw`, `/api/addr`). **Do not port-forward the router to `192.168.1.200`.** Basic auth on the ESP32 would not help, because the password would travel in plain text. TLS on the ESP32 is slow and needs certificates on the device.
 
@@ -81,7 +90,7 @@ The planned Telegram bot follows the same rule: the ESP32 only makes outgoing co
 
 1. by pass as ByPass cond — done (ByPass cond mode, issue #2)
 2. control air conditioners over IR — done (Split ACs tab, up to 8, one per relay)
-3. vent for basement
+3. vent for basement — in progress (issue #12: firmware done, Basement tab next)
 4. connect to Telegram bot
 5. fix timer to be able to schedule on in one day and off in next day — done (off earlier than on runs past midnight)
 

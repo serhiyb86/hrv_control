@@ -10,6 +10,7 @@
 //   Split ACs     - air conditioners over IR (one relay each), in-app remote scan, off timer
 //   Energy        - heat kept / lost, history charts, CSV, clear history
 //   Heat pump     - placeholder until the WPM over Modbus (#10)
+//   Basement      - basement vent on relay 8: drying / temperature by two RS485 T/RH sensors (#12)
 //   Debug         - named board inputs X1..X8 and NTCs on ADC01/ADC02 (ADS1115): live values, charts, stats, change log
 //   Advanced      - link settings, raw register access, log
 //
@@ -21,6 +22,7 @@
 //   /h/YYYYMM.bin    one record per hour,   kept 24 months
 //   /d/YYYY.bin      one record per day,    kept 10 years
 //   Debug: /dbm/YYYYMMDD.bin minutes (8 days), /dbh/YYYYMM.bin hours (3 months), /dbe/YYYYMM.bin input changes (1 month)
+//   Basement vent: /bsm/YYYYMMDD.bin 5-minute records (31 days), /bsd/YYYY.bin days (10 years)
 //   stoGuard() (hourly) applies the retention and frees space when less than 80 KB is left
 
 #include <Arduino.h>
@@ -259,6 +261,31 @@ struct DbgAn { float v, ohm, t; const char *err; uint8_t pga; };                
 typedef std::function<void(const DbgMin &)> DbgMinCb;
 typedef std::function<void(const DbgHour &)> DbgHourCb;
 
+// Basement vent (#12): a fan (and damper) on board relay 8, independent of the HRV. Two RS485 T/RH sensors
+// (XY-MD02 / SHT20 type) on the HRV bus, same baud rate, own addresses. Own NVS key "bs", so cfg is untouched.
+const uint32_t BS_MAGIC = 0x42533031;    // "BS01"
+const int BS_RELAY = 7;                   // board relay 8
+struct BsCfg {
+  uint32_t magic;
+  uint8_t on, mode, hrs;                  // enabled; 0 auto, 1 off by hand; only between from and to
+  uint8_t aIn, aOut, fc; uint16_t reg;    // sensor addresses, read function (3 / 4), register of T (RH follows)
+  uint8_t dry, temp;                      // goals: drying, keeping the temperature range
+  uint8_t rhTgt, rhHyst;                  // basement RH above rhTgt %, stop at rhTgt - rhHyst
+  float dAH, dHyst;                       // outdoor AH at least dAH g/m³ below the basement; hysteresis g/m³
+  int8_t tLo, tHi, dT, tHyst, toMin;      // basement range °C; outdoor cooler / warmer by dT; hysteresis; outdoor min °C
+  uint16_t hold, maxDay, runMin, from, to; // min on / off time (min); max run per day (min, 0 none); Run for N min; allowed hours
+};
+struct BsSen { float t, rh; uint8_t fails; uint32_t okMs, okCnt, errCnt; String err; };   // live sensor reading
+const uint32_t BSD_MAGIC = 0x42534431;   // "BSD1": fan run time of the day, NVS key "bsday"
+struct BsDayCnt { uint32_t magic, day, sec; };
+// History: /bsm/YYYYMMDD.bin one record per 5 minutes (31 days), /bsd/YYYY.bin one per day (10 years). °C / % x10.
+// In = basement, out = outdoor. run = seconds the fan ran in the slot; st = state at the end of the slot.
+struct __attribute__((packed)) BsRec { uint32_t t; int16_t ti, hi, to, ho; uint16_t run; uint8_t st; };              // 15 B
+struct __attribute__((packed)) BsDay { uint32_t t; int16_t ti, hi, to, ho, hMin, hMax; uint16_t run, n; };          // 20 B: run min, n slots
+static_assert(sizeof(BsRec) == 15 && sizeof(BsDay) == 20, "basement record layout is stored in files");
+struct BsAcc { uint32_t t, ms, runMs; double s[4]; uint16_t n[4]; uint8_t st; };   // slot being built
+typedef std::function<void(const BsRec &)> BsRecCb;
+
 // Storage guard: one entry per history folder on the main file system. keep = days (0 = no retention), kind = file name
 // YYYYMMDD (0), YYYYMM (1), YYYY (2); prio = order of deletion on low space (0 first), -1 = never deleted by the guard.
 struct HistDir { const char *dir, *what; uint16_t keep; uint8_t kind; int8_t prio; };
@@ -349,15 +376,29 @@ const float ADS_FS[6] = {6.144f, 4.096f, 2.048f, 1.024f, 0.512f, 0.256f};   // A
 const int DBG_EV_MAX = 200, DBG_EV_DAY = 500;     // changes sent to the chart; changes stored per day
 
 const HistDir HIST_DIRS[] = {
-  {"/m", "HRV minutes", 7, 0, 1}, {"/h", "HRV hours", 730, 1, 4}, {"/d", "HRV days", 3650, 2, -1},
-  {"/dbm", "Debug minutes", 8, 0, 0}, {"/dbh", "Debug hours", 92, 1, 3}, {"/dbe", "Debug changes", 31, 1, 2},
+  {"/m", "HRV minutes", 7, 0, 2}, {"/h", "HRV hours", 730, 1, 5}, {"/d", "HRV days", 3650, 2, -1},
+  {"/dbm", "Debug minutes", 8, 0, 0}, {"/dbh", "Debug hours", 92, 1, 4}, {"/dbe", "Debug changes", 31, 1, 3},
+  {"/bsm", "Basement 5 min", 31, 0, 1}, {"/bsd", "Basement days", 3650, 2, -1},
   {"/ir", "IR commands", 0, 0, -1},
 };
+const int HIST_PRIO_MAX = 5;
 const uint32_t STO_LOW = 80 * 1024, STO_STOP = 16 * 1024;   // guard deletes below STO_LOW free; nothing is written below STO_STOP
 uint32_t stoGuardMs = 0, stoStopLogMs = 0, fsFreeMs = 0, stoHour = 0;
 size_t fsFreeB = 0;
 String stoGuardTxt;                                // last thing the guard deleted
 bool stoFull = false;                              // still below STO_LOW after deleting all it may
+
+BsCfg bs;
+BsSen bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}, bsOut = {NAN, NAN, 0, 0, 0, 0, "not read yet"};
+BsDayCnt bsDay;
+uint8_t bsSt = 0;                            // 0 disabled, 1 off by hand, 2 waiting, 3 drying, 4 cooling, 5 warming, 6 blocked, 7 manual run
+String bsWhy = "disabled";
+uint32_t bsReadMs = 0, bsTickMs = 0, bsSinceMs = 0, bsSwitchMs = 0, bsRunEndMs = 0, bsDaySavedSec = 0;
+bool bsRun = false;                          // Run for N min (RAM only)
+BsAcc bsAcc = {};
+BsRec bsBuf[4]; int bsBufN = 0;
+uint32_t bsLastDay = 0; bool bsHistInit = false;
+const char *BS_ST[] = {"disabled", "off", "waiting", "drying", "cooling", "warming", "blocked", "manual run"};
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -496,6 +537,20 @@ void loadConfig() {
   repDay = prefs.getULong("trep", 0);
   if (prefs.getBytesLength("dbg") == sizeof dbg) prefs.getBytes("dbg", &dbg, sizeof dbg);
   if (dbg.magic != DBG_MAGIC) dbgMigrate();
+  if (prefs.getBytesLength("bs") == sizeof bs) prefs.getBytes("bs", &bs, sizeof bs);
+  if (bs.magic != BS_MAGIC) bsDefaults();
+  if (prefs.getBytesLength("bsday") == sizeof bsDay) prefs.getBytes("bsday", &bsDay, sizeof bsDay);
+  if (bsDay.magic != BSD_MAGIC) bsDay = {BSD_MAGIC, 0, 0};
+  bsDaySavedSec = bsDay.sec;
+}
+
+void bsDefaults() {
+  memset(&bs, 0, sizeof bs);
+  bs.magic = BS_MAGIC;
+  bs.aIn = 1; bs.aOut = 2; bs.fc = 4; bs.reg = 1;
+  bs.dry = 1; bs.temp = 1; bs.rhTgt = 60; bs.rhHyst = 5; bs.dAH = 1.0f; bs.dHyst = 0.5f;
+  bs.tLo = 10; bs.tHi = 18; bs.dT = 3; bs.tHyst = 1; bs.toMin = -10;
+  bs.hold = 10; bs.maxDay = 0; bs.runMin = 60; bs.from = 480; bs.to = 1320;
 }
 
 // First boot with the Debug tab: the heat pump debug settings ("hp", or its defaults) become channels
@@ -547,6 +602,8 @@ void saveFilt() { prefs.putBytes("filt", &filt, sizeof filt); }
 void savePr() { prefs.putBytes("pr", &pr, sizeof pr); }
 void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
+void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
+void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
 void saveDesiredIfDirty() {
   if (desDirty && millis() - desDirtyMs > 30000) {
@@ -627,8 +684,8 @@ MbErr mbTransact(uint8_t *req, int len, uint8_t *rx, int rxMax, int expectLen, i
   return e;
 }
 
-MbErr mbRead(uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *out) {
-  uint8_t req[10] = {cfg.addr, fc, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(qty >> 8), (uint8_t)qty};
+MbErr mbReadAt(uint8_t addr, uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *out) {
+  uint8_t req[10] = {addr, fc, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(qty >> 8), (uint8_t)qty};
   uint8_t rx[300]; int n;
   MbErr e = mbTransact(req, 6, rx, sizeof rx, 5 + 2 * qty, n);
   if (e == MB_OK) {
@@ -637,6 +694,8 @@ MbErr mbRead(uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *out) {
   }
   return e;
 }
+
+MbErr mbRead(uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *out) { return mbReadAt(cfg.addr, fc, reg, qty, out); }
 
 MbErr mbWriteSingle(uint16_t reg, uint16_t val) {      // FC06
   uint8_t req[10] = {cfg.addr, 6, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val};
@@ -995,9 +1054,10 @@ int splOfRelay(int ch) {   // ch 0..7 -> AC index or -1
   return -1;
 }
 
-// relay 1..8 used by ByPass cond or by another AC
+// relay 1..8 used by ByPass cond, the basement vent or by another AC
 bool relayTaken(int relay, int except) {
   if (relay == AC_RELAY + 1 && ac.on) return true;
+  if (relay == BS_RELAY + 1 && bs.on) return true;
   int i = splOfRelay(relay - 1);
   return i >= 0 && i != except;
 }
@@ -2282,7 +2342,7 @@ void stoGuard() {
   String low;
   for (int i = 0; i < 60 && fsFree() < STO_LOW; i++) {
     bool did = false;
-    for (int p = 0; p <= 4 && !did; p++)
+    for (int p = 0; p <= HIST_PRIO_MAX && !did; p++)
       for (const HistDir &h : HIST_DIRS) {
         String last;
         if (h.prio == p && deleteOlder(h.dir, -1, last)) { did = true; low = last; break; }
@@ -2690,6 +2750,321 @@ void dbgClear() {
   rmFiles("/dbm"); rmFiles("/dbh"); rmFiles("/dbe");
   dbgLastHour = 0; dbgHistInit = true; dbgEvDay = 0;
   addLog("Debug history cleared by user");
+}
+
+// ============================================================ basement vent (#12)
+// Two RS485 T/RH sensors (basement, outdoor) read every 10 s on the HRV bus, the fan on relay 8. Goals:
+//   drying:  basement RH > rhTgt and outdoor AH <= basement AH - dAH (keep: RH > rhTgt - rhHyst, AH_out <= AH_in - dAH + dHyst)
+//   cooling: basement T > tHi and outdoor T <= basement T - dT;  warming: basement T < tLo and outdoor T >= basement T + dT
+// Moisture guard: cooling / warming need outdoor AH <= basement AH - dHyst (keep: <= basement AH). Drying stops when
+// the air would push the basement out of tLo..tHi. Guards: outdoor T >= toMin, allowed hours, max run per day,
+// min on / off time. The relay opens on sensor error, when disabled and at boot.
+float absHum(float t, float rh) {   // g/m³ (Magnus)
+  return 216.7f * (rh / 100.0f * 6.112f * expf(17.62f * t / (243.12f + t))) / (273.15f + t);
+}
+float dewPt(float t, float rh) {
+  if (rh < 1) return NAN;
+  float g = logf(rh / 100.0f) + 17.62f * t / (243.12f + t);
+  return 243.12f * g / (17.62f - g);
+}
+bool bsOk(const BsSen &s) { return !isnan(s.t) && !isnan(s.rh); }
+
+// One sensor read; the HRV link counters and last error stay as they were (a dead sensor is not an HRV link error)
+void bsReadOne(BsSen &s, uint8_t addr, const char *name) {
+  uint32_t ok0 = mbOkCnt, fail0 = mbFailCnt, errMs0 = mbLastErrMs; String err0 = mbLastErr, tx0 = mbTxHex, rx0 = mbRxHex;
+  uint16_t v[2];
+  MbErr e = mbReadAt(addr, bs.fc, bs.reg, 2, v);
+  String err = e == MB_OK ? String("") : e == MB_EXCEPTION ? String("exception ") + mbEx : String(MB_ERR_NAME[e]);
+  mbOkCnt = ok0; mbFailCnt = fail0; mbLastErrMs = errMs0; mbLastErr = err0; mbTxHex = tx0; mbRxHex = rx0;
+  if (e == MB_OK) {
+    float t = (int16_t)v[0] / 10.0f, rh = v[1] / 10.0f;
+    if (t < -40 || t > 80 || rh > 100) err = "value out of range";
+    else {
+      if (s.fails >= 3) addLog("Basement: %s sensor (addr %u) answers again", name, addr);
+      s.t = t; s.rh = rh; s.fails = 0; s.okMs = millis(); s.okCnt++; s.err = "";
+      return;
+    }
+  }
+  s.errCnt++;
+  s.err = err;
+  if (s.fails < 255) s.fails++;
+  if (s.fails == 3) { s.t = s.rh = NAN; addLog("Basement: %s sensor (addr %u) does not answer: %s", name, addr, err.c_str()); }
+}
+
+void bsRelay(bool on, const char *src) {
+  if (relayState[BS_RELAY] == on) return;
+  setRelay(BS_RELAY, on);
+  bsSinceMs = bsSwitchMs = millis();
+  addLog("%s: relay 8 %s", src, on ? "closed (basement fan on)" : "open (basement fan off)");
+}
+
+void bsStop(uint8_t st, const String &why, const char *src) {
+  bsSt = st; bsWhy = why;
+  bsRelay(false, src);
+}
+
+bool bsInHours() {
+  if (!bs.hrs) return true;
+  time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
+  int m = tm.tm_hour * 60 + tm.tm_min;
+  return bs.from < bs.to ? (m >= bs.from && m < bs.to) : (m >= bs.from || m < bs.to);
+}
+
+// Run time of the day (for maxDay), kept across restarts; saved every 10 min of running
+void bsCount(uint32_t dtMs) {
+  if (timeValid()) {
+    uint32_t d = dayStartOf(nowT());
+    if (bsDay.day != d) { bsDay.day = d; bsDay.sec = 0; saveBsDay(); }
+  }
+  static uint32_t rest = 0;
+  if (relayState[BS_RELAY]) { rest += dtMs; bsDay.sec += rest / 1000; rest %= 1000; }
+  if (bsDay.sec - bsDaySavedSec >= 600) saveBsDay();
+}
+
+void bsEval() {
+  if (!bs.on) { if (bsSt) bsStop(0, "disabled", "Basement vent disabled"); return; }
+  if (bsRun) {
+    int32_t left = (int32_t)(bsRunEndMs - millis());
+    if (left > 0) {
+      bsSt = 7; bsWhy = "manual run, " + String((left + 59999) / 60000) + " min left";
+      bsRelay(true, "Basement vent (manual run)");
+      return;
+    }
+    bsRun = false;
+    bsSwitchMs = 0;   // back to Auto: no hold time after a manual run
+    addLog("Basement vent: manual run ended");
+  }
+  if (bs.mode == 1) { bsStop(1, "switched off by hand", "Basement vent off"); return; }
+  if (!bsOk(bsIn) || !bsOk(bsOut)) {
+    String w = !bsOk(bsIn) ? "basement sensor: " + bsIn.err : "outdoor sensor: " + bsOut.err;
+    bsStop(6, w, "Basement vent: sensor error"); return;
+  }
+  if (bs.hrs && !timeValid()) { bsStop(6, "time not synced (allowed hours are set)", "Basement vent"); return; }
+  if (!bsInHours()) {
+    char b[60];
+    snprintf(b, sizeof b, "outside allowed hours %02d:%02d–%02d:%02d", bs.from / 60, bs.from % 60, bs.to / 60, bs.to % 60);
+    bsStop(6, b, "Basement vent: end of allowed hours"); return;
+  }
+  bool running = relayState[BS_RELAY];
+  if (bs.maxDay && bsDay.sec >= bs.maxDay * 60UL) {
+    bsStop(6, "ran " + String(bsDay.sec / 60) + " min today, limit " + String(bs.maxDay) + " min", "Basement vent: daily limit"); return;
+  }
+  float ti = bsIn.t, hi = bsIn.rh, to = bsOut.t, ho = bsOut.rh;
+  float ai = absHum(ti, hi), ao = absHum(to, ho);
+  float h = bs.tHyst;
+  uint8_t cur = running ? bsSt : 0;   // goal that runs now (keep thresholds apply to it)
+  char why[150];
+  uint8_t want = 0;
+  const char *blk = nullptr;
+  if (to < bs.toMin - (running ? h : 0)) blk = "outdoor too cold";
+  // drying
+  bool dKeep = cur == 3;
+  bool dRh = hi > bs.rhTgt - (dKeep ? bs.rhHyst : 0);
+  bool dAh = ao <= ai - bs.dAH + (dKeep ? bs.dHyst : 0);
+  bool dRange = !((to < ti && ti < bs.tLo + (dKeep ? 0 : h)) || (to > ti && ti > bs.tHi - (dKeep ? 0 : h)));
+  bool moist = ao <= ai - (cur == 4 || cur == 5 ? 0 : bs.dHyst);   // moisture guard for cooling / warming
+  bool cKeep = cur == 4, wKeep = cur == 5;
+  bool cool = ti > bs.tHi - (cKeep ? h : 0) && to <= ti - bs.dT + (cKeep ? h : 0);
+  bool warm = ti < bs.tLo + (wKeep ? h : 0) && to >= ti + bs.dT - (wKeep ? h : 0);
+  if (blk) {}
+  else if (bs.dry && dRh && dAh && dRange) want = 3;
+  else if (bs.temp && cool && moist) want = 4;
+  else if (bs.temp && warm && moist) want = 5;
+  if (want == 3) snprintf(why, sizeof why, "RH %.0f %% > %d %% · AH %.1f, outdoor %.1f g/m³", hi, bs.rhTgt, ai, ao);
+  else if (want == 4) snprintf(why, sizeof why, "basement %.1f °C > %d °C · outdoor %.1f °C", ti, bs.tHi, to);
+  else if (want == 5) snprintf(why, sizeof why, "basement %.1f °C < %d °C · outdoor %.1f °C", ti, bs.tLo, to);
+  else if (blk) snprintf(why, sizeof why, "%s (%.1f °C, min %d °C)", blk, to, bs.toMin);
+  else if (bs.dry && dRh && !dAh) snprintf(why, sizeof why, "RH %.0f %% · outdoor air too humid (AH %.1f, basement %.1f g/m³)", hi, ao, ai);
+  else if (bs.dry && dRh && !dRange) snprintf(why, sizeof why, "RH %.0f %% · outdoor air would take the basement out of %d–%d °C", hi, bs.tLo, bs.tHi);
+  else if (bs.temp && (cool || warm) && !moist) snprintf(why, sizeof why, "basement %.1f °C · outdoor air too humid (AH %.1f, basement %.1f g/m³)", ti, ao, ai);
+  else snprintf(why, sizeof why, "RH %.0f %%, %.1f °C · nothing to do", hi, ti);
+  bool need = want != 0;
+  uint32_t holdMs = bs.hold * 60000UL;
+  if (need != running && bsSwitchMs && millis() - bsSwitchMs < holdMs) {
+    if (!running) bsSt = blk ? 6 : 2;
+    bsWhy = String(why) + " · min hold time, can switch in " + String((holdMs - (millis() - bsSwitchMs) + 59999) / 60000) + " min";
+    return;
+  }
+  bsRelay(need, "Basement vent");
+  bool wanted = blk || (bs.dry && dRh) || (bs.temp && (cool || warm));   // something to do, but a guard holds it
+  bsSt = need ? want : wanted ? 6 : 2;
+  bsWhy = why;
+}
+
+// ---- history: one record per 5 minutes while enabled and the time is valid
+void pathBsMin(char *b, uint32_t t) { struct tm tm; localTm(t, tm); sprintf(b, "/bsm/%04d%02d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday); }
+void pathBsDay(char *b, uint32_t t) { struct tm tm; localTm(t, tm); sprintf(b, "/bsd/%04d.bin", tm.tm_year + 1900); }
+
+void bsFlush() {
+  if (fsOk) {
+    char p[24];
+    for (int i = 0; i < bsBufN; i++) { pathBsMin(p, bsBuf[i].t); appendRec(p, &bsBuf[i], sizeof(BsRec)); }
+  }
+  bsBufN = 0;
+}
+
+void bsFinishSlot() {
+  const BsAcc &a = bsAcc;
+  if (!a.ms) return;
+  BsRec r;
+  r.t = a.t;
+  int16_t *f[4] = {&r.ti, &r.hi, &r.to, &r.ho};
+  for (int k = 0; k < 4; k++) *f[k] = a.n[k] ? toI16(a.s[k] / a.n[k]) : NOVAL;
+  r.run = (uint16_t)min(300L, lround(300.0 * a.runMs / a.ms));
+  r.st = a.st;
+  bsBuf[bsBufN++] = r;
+  if (bsBufN >= 4) bsFlush();
+}
+
+void bsSample(uint32_t dtMs) {
+  if (!bs.on || !timeValid()) {   // disabled: keep the slot recorded so far
+    if (bsAcc.t) { bsFinishSlot(); memset(&bsAcc, 0, sizeof bsAcc); }
+    return;
+  }
+  uint32_t now = nowT(), key = now - now % 300;
+  if (bsAcc.t != key) {
+    if (bsAcc.t) bsFinishSlot();
+    memset(&bsAcc, 0, sizeof bsAcc);
+    bsAcc.t = key;
+  }
+  float v[4] = {bsIn.t, bsIn.rh, bsOut.t, bsOut.rh};
+  for (int k = 0; k < 4; k++) if (!isnan(v[k])) { bsAcc.s[k] += v[k]; bsAcc.n[k]++; }
+  bsAcc.ms += dtMs;
+  if (relayState[BS_RELAY]) bsAcc.runMs += dtMs;
+  bsAcc.st = bsSt;
+}
+
+void eachBsRec(uint32_t t0, uint32_t t1, const BsRecCb &cb) {
+  if (fsOk) {
+    char p[24];
+    for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
+      pathBsMin(p, d);
+      readRecs(p, sizeof(BsRec), t0, t1, [&](const uint8_t *b) { BsRec r; memcpy(&r, b, sizeof r); cb(r); });
+    }
+  }
+  for (int i = 0; i < bsBufN; i++) if (bsBuf[i].t >= t0 && bsBuf[i].t < t1) cb(bsBuf[i]);
+}
+
+bool bsDayOf(uint32_t d, BsDay &o) {
+  double s[4] = {0, 0, 0, 0}; uint32_t n[4] = {0, 0, 0, 0}, run = 0, cnt = 0;
+  int16_t mn = NOVAL, mx = NOVAL;
+  eachBsRec(d, nextDay(d), [&](const BsRec &r) {
+    cnt++; run += r.run;
+    const int16_t v[4] = {r.ti, r.hi, r.to, r.ho};
+    for (int k = 0; k < 4; k++) if (v[k] != NOVAL) { s[k] += v[k]; n[k]++; }
+    if (r.hi != NOVAL) { if (mn == NOVAL || r.hi < mn) mn = r.hi; if (r.hi > mx) mx = r.hi; }
+  });
+  if (!cnt) return false;
+  o.t = d;
+  int16_t *f[4] = {&o.ti, &o.hi, &o.to, &o.ho};
+  for (int k = 0; k < 4; k++) *f[k] = n[k] ? (int16_t)lround(s[k] / n[k]) : NOVAL;
+  o.hMin = mn; o.hMax = mx; o.run = (uint16_t)((run + 30) / 60); o.n = (uint16_t)cnt;
+  return true;
+}
+
+// Days from files, plus the days not rolled up yet (built from the 5-minute records)
+void eachBsDay(uint32_t t0, uint32_t t1, const std::function<void(const BsDay &)> &cb) {
+  if (fsOk) {
+    char p[24];
+    for (uint32_t y = yearStartOf(t0); y < t1; y = nextYear(y)) {
+      pathBsDay(p, y);
+      readRecs(p, sizeof(BsDay), t0, t1, [&](const uint8_t *b) { BsDay r; memcpy(&r, b, sizeof r); cb(r); });
+    }
+  }
+  uint32_t today = dayStartOf(nowT());
+  uint32_t d = bsLastDay ? nextDay(bsLastDay) : today;
+  if (d + 3 * 86400UL < today) d = dayStartOf(today - 2 * 86400UL);
+  for (; d <= today; d = nextDay(d)) {
+    if (d < t0 || d >= t1) continue;
+    BsDay r;
+    if (bsDayOf(d, r)) cb(r);
+  }
+}
+
+void bsRollup() {
+  if (!fsOk || !timeValid()) return;
+  uint32_t today = dayStartOf(nowT());
+  if (!bsHistInit) { bsHistInit = true; bsLastDay = lastRecT("/bsd", sizeof(BsDay)); }
+  uint32_t d = bsLastDay ? nextDay(bsLastDay) : dayStartOf(today - 31 * 86400UL);
+  if (d + 32 * 86400UL < today) d = dayStartOf(today - 31 * 86400UL);
+  char p[24];
+  for (int g = 0; d < today && g < 40; d = nextDay(d), g++) {
+    BsDay r;
+    if (bsDayOf(d, r)) { pathBsDay(p, d); appendRec(p, &r, sizeof r); }
+    bsLastDay = d;
+  }
+}
+
+void bsClear() {
+  bsBufN = 0;
+  memset(&bsAcc, 0, sizeof bsAcc);
+  rmFiles("/bsm"); rmFiles("/bsd");
+  bsLastDay = 0; bsHistInit = true;
+  addLog("Basement history cleared by user");
+}
+
+// In the loop: sensors every 10 s (only while enabled), then the control; history and run time on every call
+void bsTick() {
+  uint32_t ms = millis();
+  static uint32_t lastDay = 0;
+  if (bsTickMs && ms - bsTickMs < 1000) return;
+  uint32_t dt = bsTickMs ? ms - bsTickMs : 0;
+  bsTickMs = ms;
+  bsCount(dt);
+  bsSample(dt);   // the state that held since the last call (finishes the last slot of a day first)
+  if (timeValid()) { uint32_t d = dayStartOf(nowT()); if (d != lastDay) { lastDay = d; bsRollup(); } }
+  if (bs.on && (!bsReadMs || ms - bsReadMs >= 10000)) {
+    bsReadMs = ms;
+    bsReadOne(bsIn, bs.aIn, "basement");
+    bsReadOne(bsOut, bs.aOut, "outdoor");
+  }
+  bsEval();
+}
+
+// Checks and stores new settings (web, later Telegram). Returns an error text, empty when saved.
+String bsApply(BsCfg b, const char *src) {
+  b.mode = b.mode ? 1 : 0;
+  if (b.fc != 3) b.fc = 4;
+  b.aIn = constrain(b.aIn, 1, 247); b.aOut = constrain(b.aOut, 1, 247);
+  b.rhTgt = constrain(b.rhTgt, 30, 90); b.rhHyst = constrain(b.rhHyst, 1, 20);
+  b.dAH = constrain(b.dAH, 0.2f, 5.0f); b.dHyst = constrain(b.dHyst, 0.1f, 3.0f);
+  b.tLo = constrain(b.tLo, 0, 25); b.tHi = constrain(b.tHi, 5, 35); b.dT = constrain(b.dT, 1, 15);
+  b.tHyst = constrain(b.tHyst, 0, 5); b.toMin = constrain(b.toMin, -30, 20);
+  b.hold = constrain(b.hold, 0, 240); b.maxDay = constrain(b.maxDay, 0, 1440); b.runMin = constrain(b.runMin, 5, 480);
+  b.from %= 1440; b.to %= 1440;
+  if (b.aIn == b.aOut) return "the two sensors need different addresses";
+  if (b.aIn == cfg.addr || b.aOut == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
+  if (b.tHi <= b.tLo) return "the upper temperature must be above the lower one";
+  if (b.hrs && b.from == b.to) return "start and end time must differ";
+  int s = splOfRelay(BS_RELAY);
+  if (b.on && s >= 0) return String("relay 8 is used by split AC ") + spl[s].name;
+  bool sens = b.aIn != bs.aIn || b.aOut != bs.aOut || b.fc != bs.fc || b.reg != bs.reg || (b.on && !bs.on);
+  bs = b;
+  saveBs();
+  if (sens) {   // read again at once, forget the old values
+    bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}; bsOut = {NAN, NAN, 0, 0, 0, 0, "not read yet"};
+    bsReadMs = 0;
+  }
+  if (!bs.on) bsRun = false;
+  addLog("%s: Basement vent saved (%s, RH %d %%, %d–%d °C)", src, bs.on ? "enabled" : "disabled", bs.rhTgt, bs.tLo, bs.tHi);
+  bsTickMs = 0;   // evaluate in this loop pass
+  return "";
+}
+
+// mode: 0 auto, 1 off, 2 run for min minutes. Returns an error text, empty when done.
+String bsSetMode(int m, int mins, const char *src) {
+  if (!bs.on) return "the basement vent is disabled";
+  if (m == 2) {
+    mins = constrain(mins > 0 ? mins : bs.runMin, 1, 480);
+    bsRun = true; bsRunEndMs = millis() + mins * 60000UL;
+    addLog("%s: basement fan run for %d min", src, mins);
+  } else {
+    if (bsRun) { bsRun = false; bsSwitchMs = 0; }
+    if (bs.mode != m) { bs.mode = m; saveBs(); }
+    addLog("%s: basement vent %s", src, m ? "off" : "auto");
+  }
+  bsTickMs = 0;
+  return "";
 }
 
 // ============================================================ polling
@@ -3181,6 +3556,25 @@ void handleConfigSet() {
     addLog("Debug channel %s: %s (%s)", op == "add" ? "added" : "saved", c.name, DBG_SRC[src]);
     sendOk();
     return;
+  } else if (sec == "bs") {        // own key "bs", not in cfg
+    auto num = [](const char *k, float lo, float hi, float d) { float v = parseF(server.arg(k)); return isnan(v) ? d : constrain(v, lo, hi); };
+    auto flag = [](const char *k, uint8_t d) -> uint8_t { return server.hasArg(k) ? (server.arg(k).toInt() ? 1 : 0) : d; };
+    BsCfg b = bs;
+    b.on = flag("on", b.on); b.dry = flag("dry", b.dry); b.temp = flag("temp", b.temp); b.hrs = flag("hrs", b.hrs);
+    b.aIn = (uint8_t)lroundf(num("aIn", 1, 247, b.aIn)); b.aOut = (uint8_t)lroundf(num("aOut", 1, 247, b.aOut));
+    b.fc = (uint8_t)lroundf(num("fc", 3, 4, b.fc)); b.reg = (uint16_t)lroundf(num("reg", 0, 65535, b.reg));
+    b.rhTgt = (uint8_t)lroundf(num("rhTgt", 30, 90, b.rhTgt)); b.rhHyst = (uint8_t)lroundf(num("rhHyst", 1, 20, b.rhHyst));
+    b.dAH = roundf(num("dAH", 0.2f, 5, b.dAH) * 10) / 10; b.dHyst = roundf(num("dHyst", 0.1f, 3, b.dHyst) * 10) / 10;
+    b.tLo = (int8_t)lroundf(num("tLo", 0, 25, b.tLo)); b.tHi = (int8_t)lroundf(num("tHi", 5, 35, b.tHi));
+    b.dT = (int8_t)lroundf(num("dT", 1, 15, b.dT)); b.tHyst = (int8_t)lroundf(num("tHyst", 0, 5, b.tHyst));
+    b.toMin = (int8_t)lroundf(num("toMin", -30, 20, b.toMin));
+    b.hold = (uint16_t)lroundf(num("hold", 0, 240, b.hold)); b.maxDay = (uint16_t)lroundf(num("maxDay", 0, 1440, b.maxDay));
+    b.runMin = (uint16_t)lroundf(num("runMin", 5, 480, b.runMin));
+    b.from = (uint16_t)lroundf(num("from", 0, 1439, b.from)); b.to = (uint16_t)lroundf(num("to", 0, 1439, b.to));
+    String e = bsApply(b, "Web");
+    if (e.length()) { sendErr(e); return; }
+    sendOk();
+    return;
   } else { sendErr("unknown section"); return; }
   saveConfig();
   sendOk();
@@ -3273,7 +3667,7 @@ void handleSplitCfg() {
   bool add = id < 0;
   if (!add && (id >= SPL_MAX || !splUsed(id))) { sendErr("no such AC"); return; }
   if (relayTaken(relay, add ? -1 : id)) {
-    sendErr("relay " + String(relay) + " is in use" + (relay == AC_RELAY + 1 && ac.on ? " by ByPass cond" : ""));
+    sendErr("relay " + String(relay) + " is in use" + (relay == AC_RELAY + 1 && ac.on ? " by ByPass cond" : relay == BS_RELAY + 1 && bs.on ? " by Basement vent" : ""));
     return;
   }
   if (add) {
@@ -3758,6 +4152,110 @@ void handleDbgHist() {
   server.sendContent("");
 }
 
+// ============================================================ web: basement vent
+void bsSenJson(String &j, const char *k, const BsSen &s, uint8_t addr) {
+  j += ",\""; j += k; j += "\":{\"addr\":"; j += addr;
+  j += ",\"t\":"; jNum(j, s.t, 1); j += ",\"rh\":"; jNum(j, s.rh, 1);
+  bool ok = bsOk(s);
+  j += ",\"ah\":"; jNum(j, ok ? absHum(s.t, s.rh) : NAN, 2); j += ",\"dp\":"; jNum(j, ok ? dewPt(s.t, s.rh) : NAN, 1);
+  j += ",\"err\":\""; j += jsonEsc(s.err); j += "\",\"age\":"; j += s.okMs ? (long)((millis() - s.okMs) / 1000) : -1L;
+  j += ",\"okc\":"; j += s.okCnt; j += ",\"errc\":"; j += s.errCnt; j += '}';
+}
+
+void handleBsGet() {
+  String j; j.reserve(1200);
+  j += "{\"on\":"; j += bs.on; j += ",\"st\":"; j += bsSt; j += ",\"stn\":\""; j += BS_ST[bsSt];
+  j += "\",\"why\":\""; j += jsonEsc(bsWhy); j += "\",\"relay\":"; j += relayState[BS_RELAY] ? 1 : 0;
+  j += ",\"ago\":"; j += bsSinceMs ? (long)((millis() - bsSinceMs) / 1000) : -1L;
+  j += ",\"run\":"; j += bsRun ? max(0L, (long)(int32_t)(bsRunEndMs - millis()) / 1000) : 0L;
+  j += ",\"mode\":"; j += bs.mode; j += ",\"day\":"; j += bsDay.sec / 60;
+  j += ",\"splRelay\":"; j += splOfRelay(BS_RELAY) >= 0 ? 1 : 0;
+  bsSenJson(j, "in", bsIn, bs.aIn);
+  bsSenJson(j, "out", bsOut, bs.aOut);
+  j += ",\"cfg\":{\"on\":"; j += bs.on; j += ",\"aIn\":"; j += bs.aIn; j += ",\"aOut\":"; j += bs.aOut;
+  j += ",\"fc\":"; j += bs.fc; j += ",\"reg\":"; j += bs.reg; j += ",\"dry\":"; j += bs.dry; j += ",\"temp\":"; j += bs.temp;
+  j += ",\"rhTgt\":"; j += bs.rhTgt; j += ",\"rhHyst\":"; j += bs.rhHyst;
+  j += ",\"dAH\":"; jNum(j, bs.dAH, 1); j += ",\"dHyst\":"; jNum(j, bs.dHyst, 1);
+  j += ",\"tLo\":"; j += bs.tLo; j += ",\"tHi\":"; j += bs.tHi; j += ",\"dT\":"; j += bs.dT;
+  j += ",\"tHyst\":"; j += bs.tHyst; j += ",\"toMin\":"; j += bs.toMin;
+  j += ",\"hold\":"; j += bs.hold; j += ",\"maxDay\":"; j += bs.maxDay; j += ",\"runMin\":"; j += bs.runMin;
+  j += ",\"hrs\":"; j += bs.hrs; j += ",\"from\":"; j += bs.from; j += ",\"to\":"; j += bs.to;
+  j += "}}";
+  sendJson(j);
+}
+
+// POST /api/bs/mode m=auto|off|run [min]
+void handleBsMode() {
+  String m = server.arg("m");
+  int k = m == "auto" ? 0 : m == "off" ? 1 : m == "run" ? 2 : -1;
+  if (k < 0) { sendErr("unknown mode"); return; }
+  String e = bsSetMode(k, server.arg("min").toInt(), "Web");
+  if (e.length()) sendErr(e); else sendOk();
+}
+
+// GET /api/bs/hist?range=today|yday|week|month|year: points [t, T in, RH in, T out, RH out (x10), fan %, state, RH in min, max]
+void handleBsHist() {
+  if (!timeValid()) { sendErr("time not synced yet"); return; }
+  if (!fsOk) { sendErr("file system not available"); return; }
+  String r = server.arg("range");
+  uint32_t now = nowT(), t0, t1, step;
+  if (r == "yday") { t1 = dayStartOf(now); t0 = prevDay(t1); step = 300; }
+  else if (r == "week") { step = 1800; t1 = now - now % step + step; t0 = t1 - 336 * step; }
+  else if (r == "month") { step = 10800; t1 = now - now % step + step; t0 = t1 - 248 * step; }
+  else if (r == "year") { step = 86400; t1 = nextDay(dayStartOf(now)); t0 = dayStartOf(now - 365 * 86400UL); }
+  else { r = "today"; t0 = dayStartOf(now); t1 = nextDay(t0); step = 300; }
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String c; c.reserve(2200);
+  c = "{\"range\":\""; c += r; c += "\",\"t0\":"; c += t0; c += ",\"t1\":"; c += t1; c += ",\"step\":"; c += step;
+  c += ",\"now\":"; c += now; c += ",\"pts\":[";
+  struct Slot { uint32_t t, runS, slotS; double s[4]; uint16_t n[4]; int16_t mn, mx; uint8_t st; } cur;
+  bool any = false, first = true;
+  auto reset = [&](uint32_t t) { memset(&cur, 0, sizeof cur); cur.t = t; cur.mn = cur.mx = NOVAL; any = false; };
+  auto emit = [&]() {
+    if (!any) return;
+    if (!first) c += ',';
+    first = false;
+    c += '['; c += cur.t;
+    for (int k = 0; k < 4; k++) { c += ','; if (cur.n[k]) c += (int)lround(cur.s[k] / cur.n[k]); else c += "null"; }
+    c += ','; c += cur.slotS ? (int)lround(100.0 * cur.runS / cur.slotS) : 0;
+    c += ','; c += cur.st;
+    c += ','; if (cur.mn != NOVAL) c += cur.mn; else c += "null";
+    c += ','; if (cur.mx != NOVAL) c += cur.mx; else c += "null";
+    c += ']';
+    if (c.length() > 2000) { server.sendContent(c); c = ""; }
+  };
+  auto addV = [&](const int16_t *v, int16_t mn, int16_t mx) {
+    for (int k = 0; k < 4; k++) if (v[k] != NOVAL) { cur.s[k] += v[k]; cur.n[k]++; }
+    if (mn != NOVAL && (cur.mn == NOVAL || mn < cur.mn)) cur.mn = mn;
+    if (mx > cur.mx) cur.mx = mx;   // NOVAL is the smallest int16
+    any = true;
+  };
+  if (step < 86400) {
+    reset(t0);
+    eachBsRec(t0, t1, [&](const BsRec &x) {
+      uint32_t st = t0 + (x.t - t0) / step * step;
+      if (st != cur.t) { emit(); reset(st); }
+      const int16_t v[4] = {x.ti, x.hi, x.to, x.ho};
+      addV(v, x.hi, x.hi);
+      cur.runS += x.run; cur.slotS += 300; cur.st = x.st;
+    });
+    emit();
+  } else {
+    eachBsDay(t0, t1, [&](const BsDay &x) {
+      reset(x.t);
+      const int16_t v[4] = {x.ti, x.hi, x.to, x.ho};
+      addV(v, x.hMin, x.hMax);
+      cur.runS = x.run * 60UL; cur.slotS = x.n * 300UL;
+      emit();
+    });
+  }
+  c += "]}";
+  server.sendContent(c);
+  server.sendContent("");
+}
+
 // ============================================================ web: pages
 void handleRoot() {
   server.sendHeader("Cache-Control", "no-cache");
@@ -3778,6 +4276,7 @@ void handleRelays() {
     page += "<p>Relay " + String(ch + 1) + " — <b>" + (relayState[ch] ? "ON" : "OFF") + "</b> &nbsp; ";
     int s = splOfRelay(ch);
     if (ch == AC_RELAY && ac.on) page += "<i>controlled by ByPass cond (Automation tab)</i></p>";
+    else if (ch == BS_RELAY && bs.on) page += "<i>controlled by Basement vent (Basement tab)</i></p>";
     else if (s >= 0) page += "<i>IR for split AC " + String(spl[s].name) + " (Split ACs tab)</i></p>";
     else page += "<a href='/relay?ch=" + String(ch) + "&state=1'>ON</a> &nbsp; "
                  "<a href='/relay?ch=" + String(ch) + "&state=0'>OFF</a></p>";
@@ -3793,6 +4292,7 @@ void handleRelay() {
     return;
   }
   if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by ByPass cond. Disable ByPass cond in Automation first."); return; }
+  if (ch == BS_RELAY && bs.on) { server.send(409, "text/plain", "Relay 8 is controlled by Basement vent. Disable it on the Basement tab first."); return; }
   if (splOfRelay(ch) >= 0) { server.send(409, "text/plain", "This relay carries the IR signal of a split AC. Change it on the Split ACs tab."); return; }
   setRelay(ch, state == 1);
   server.sendHeader("Location", "/relays");
@@ -3817,7 +4317,7 @@ void setup() {
 
   fsOk = LittleFS.begin(true);
   if (fsOk) {
-    const char *dirs[] = {"/m", "/h", "/d", "/ir", "/dbm", "/dbh", "/dbe"};
+    const char *dirs[] = {"/m", "/h", "/d", "/ir", "/dbm", "/dbh", "/dbe", "/bsm", "/bsd"};
     for (const char *d : dirs) if (!LittleFS.exists(d)) LittleFS.mkdir(d);
     const char *old[] = {"/hpm", "/hph", "/hpe"};   // heat pump history before the Debug tab: not migrated
     for (const char *d : old) if (LittleFS.exists(d)) { rmFiles(d); LittleFS.rmdir(d); addLog("Removed old heat pump history %s", d); }
@@ -3875,6 +4375,10 @@ void setup() {
   server.on("/api/filter/reset", HTTP_POST, [] { filtReset("Web"); sendOk(); });
   server.on("/api/dbg", HTTP_GET, handleDbg);
   server.on("/api/dbg/hist", HTTP_GET, handleDbgHist);
+  server.on("/api/bs", HTTP_GET, handleBsGet);
+  server.on("/api/bs/mode", HTTP_POST, handleBsMode);
+  server.on("/api/bs/hist", HTTP_GET, handleBsHist);
+  server.on("/api/bs/clear", HTTP_POST, [] { if (!fsOk) { sendErr("file system not available"); return; } bsClear(); sendOk(); });
   server.on("/api/dbg/clear", HTTP_POST, [] { if (!fsOk) { sendErr("file system not available"); return; } dbgClear(); sendOk(); });
   server.begin();
   tgBegin();
@@ -3896,6 +4400,7 @@ void loop() {
   scanTick();
   splTick();
   dbgTick();
+  bsTick();
   tgTick();
   tnTick();
   saveDesiredIfDirty();
