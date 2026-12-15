@@ -197,7 +197,7 @@ const uint32_t PR_MAGIC = 0x50523031;    // "PR01"
 struct PrCfg { uint32_t magic; uint8_t bs, be, bm, as, ae; };   // boost speeds and minutes, away speeds
 const uint32_t PRS_MAGIC = 0x50525331;   // "PRS1"
 struct PrRun { uint32_t magic; uint8_t m, pOn, pS, pE; uint32_t endT; };   // m 0 none, 1 boost, 2 away; endT 0 = unknown
-enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_N };
+enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_BSRH, TN_BSCOLD, TN_BSLIM, TN_BSSEN, TN_N };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -275,6 +275,10 @@ struct BsCfg {
   int8_t tLo, tHi, dT, tHyst, toMin;      // basement range °C; outdoor cooler / warmer by dT; hysteresis; outdoor min °C
   uint16_t hold, maxDay, runMin, from, to; // min on / off time (min); max run per day (min, 0 none); Run for N min; allowed hours
 };
+// Basement alerts (Telegram), own NVS key "bsn": RH above rhMax % for rhH hours, basement below coldT °C,
+// fan stopped by its daily limit, a sensor not answering for tg.sensMin minutes
+const uint32_t BSN_MAGIC = 0x42534E31;   // "BSN1"
+struct BsTn { uint32_t magic; uint8_t evRh, rhMax, rhH, evCold; int8_t coldT; uint8_t evLim, evSen; };
 struct BsSen { float t, rh; uint8_t fails; uint32_t okMs, okCnt, errCnt; String err; };   // live sensor reading
 const uint32_t BSD_MAGIC = 0x42534431;   // "BSD1": fan run time of the day, NVS key "bsday"
 struct BsDayCnt { uint32_t magic, day, sec; };
@@ -391,6 +395,7 @@ bool stoFull = false;                              // still below STO_LOW after 
 BsCfg bs;
 BsSen bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}, bsOut = {NAN, NAN, 0, 0, 0, 0, "not read yet"};
 BsDayCnt bsDay;
+BsTn bsn;
 uint8_t bsSt = 0;                            // 0 disabled, 1 off by hand, 2 waiting, 3 drying, 4 cooling, 5 warming, 6 blocked, 7 manual run
 String bsWhy = "disabled";
 uint32_t bsReadMs = 0, bsTickMs = 0, bsSinceMs = 0, bsSwitchMs = 0, bsRunEndMs = 0, bsDaySavedSec = 0;
@@ -542,6 +547,8 @@ void loadConfig() {
   if (prefs.getBytesLength("bsday") == sizeof bsDay) prefs.getBytes("bsday", &bsDay, sizeof bsDay);
   if (bsDay.magic != BSD_MAGIC) bsDay = {BSD_MAGIC, 0, 0};
   bsDaySavedSec = bsDay.sec;
+  if (prefs.getBytesLength("bsn") == sizeof bsn) prefs.getBytes("bsn", &bsn, sizeof bsn);
+  if (bsn.magic != BSN_MAGIC) bsn = {BSN_MAGIC, 1, 75, 6, 1, 5, 1, 1};
 }
 
 void bsDefaults() {
@@ -603,6 +610,7 @@ void savePr() { prefs.putBytes("pr", &pr, sizeof pr); }
 void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
+void saveBsn() { prefs.putBytes("bsn", &bsn, sizeof bsn); }
 void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
 void saveDesiredIfDirty() {
@@ -1486,7 +1494,7 @@ void tgRegisterCommands() {
     {"on", "Switch the unit on"}, {"off", "Switch the unit off"}, {"speed", "Fan speed: /speed 5 or /speed 5 4"},
     {"boost", "Boost: high speed for a while, then back"}, {"away", "Away: low speed until stopped"},
     {"stop", "Stop Boost / Away and go back"},
-    {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"},
+    {"bypass", "ByPass cond (free cooling by bypass)"}, {"split", "Split ACs remote"}, {"basement", "Basement vent: humidity, fan"},
     {"today", "Energy report for today"}, {"week", "Energy report for the last 7 days"}, {"help", "List of commands"}};
   String b = "{\"commands\":[";
   for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
@@ -1539,6 +1547,16 @@ String tgAcState() {
   return String(S[acSt & 3]) + " — " + acWhy;
 }
 
+String tgBsSen(const BsSen &s) {
+  if (!bsOk(s)) return "— (" + s.err + ")";
+  return String(s.t, 1) + " °C · " + String(s.rh, 0) + " % · AH " + String(absHum(s.t, s.rh), 1) + " g/m³";
+}
+
+String tgBsLine() {   // one line for /status
+  String t = bsOk(bsIn) ? String(bsIn.rh, 0) + " % · " + String(bsIn.t, 1) + " °C" : String("sensor error");
+  return t + " · fan " + (relayState[BS_RELAY] ? "ON" : "OFF") + " (" + BS_ST[bsSt] + ")";
+}
+
 String tgSplLine(int i) {
   const SplitUnit &u = spl[i];
   String s = u.kind == 1 ? splStateTxt(u.st)
@@ -1585,6 +1603,7 @@ String tgStatusTxt() {
     }
   } else t += "\n⏱ Timer off";
   t += "\n🌬 ByPass cond: " + tgAcState();
+  if (bs.on) t += "\n💧 Basement: " + tgBsLine();
   if (tn.evFilt) t += "\n🧽 Filter: " + filtTxt();
   for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
@@ -1599,7 +1618,7 @@ String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
   Agg a;
   eachHour(d0, d1, [&](const Sample &s) { a.add(s); });   // same figures as the Energy page
   String t = "<b>" + hEsc(title) + "</b>";
-  if (a.w <= 0) return t + "\nThe unit has not run.";
+  if (a.w <= 0) return t + "\nThe unit has not run." + tgReportBs(d0, d1);
   float mn[3] = {NAN, NAN, NAN}, mx[3] = {NAN, NAN, NAN}; double sum[3] = {0, 0, 0}; int n[3] = {0, 0, 0};
   eachMin(d0, d1, [&](const Sample &s) {   // minute averages, so min / max are of those
     const float v[3] = {s.room, s.sup, s.out};
@@ -1619,6 +1638,31 @@ String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
   const char *const L[3] = {"Room RA   ", "Supply SA ", "Outdoor FR"};
   for (int i = 0; i < 3; i++)
     t += String("\n") + L[i] + tgF(mn[i], 1, 6) + tgF(n[i] ? sum[i] / n[i] : NAN, 1, 6) + tgF(mx[i], 1, 6);
+  return t + "</pre>" + tgReportBs(d0, d1);
+}
+
+// Basement part of the daily report: fan time and min / avg / max of the 5-minute records; "" without records
+String tgReportBs(uint32_t d0, uint32_t d1) {
+  float mn[4] = {NAN, NAN, NAN, NAN}, mx[4] = {NAN, NAN, NAN, NAN}; double sum[4] = {0, 0, 0, 0}; int n[4] = {0, 0, 0, 0};
+  uint32_t run = 0, cnt = 0;
+  eachBsRec(d0, d1, [&](const BsRec &r) {
+    cnt++; run += r.run;
+    const int16_t v[4] = {r.hi, r.ti, r.ho, r.to};
+    for (int i = 0; i < 4; i++) {
+      if (v[i] == NOVAL) continue;
+      float f = v[i] / 10.0f;
+      if (!n[i] || f < mn[i]) mn[i] = f;
+      if (!n[i] || f > mx[i]) mx[i] = f;
+      sum[i] += f; n[i]++;
+    }
+  });
+  if (!cnt) return "";
+  String t = "\n<b>💧 Basement</b>\n<pre>Fan        " + (run ? tgDur(run) : String("did not run"));
+  t += "\n\n             min   avg   max";
+  const char *const L[4] = {"RH %      ", "Temp °C   ", "Out RH %  ", "Out °C    "};
+  const int dec[4] = {0, 1, 0, 1};
+  for (int i = 0; i < 4; i++)
+    t += String("\n") + L[i] + tgF(mn[i], dec[i], 6) + tgF(n[i] ? sum[i] / n[i] : NAN, dec[i], 6) + tgF(mx[i], dec[i], 6);
   return t + "</pre>";
 }
 
@@ -1675,6 +1719,7 @@ const char TG_HELP[] =
   "/boost, /away — high speed for a while / low speed until stopped; /stop goes back\n"
   "/bypass — ByPass cond (free cooling by bypass)\n"
   "/split — split ACs remote\n"
+  "/basement — basement vent: humidity, fan Auto / Off / Run\n"
   "/today, /week — energy reports\n\n"
   "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
 
@@ -1690,7 +1735,7 @@ String tgPrRow() {   // Boost / Away buttons, or Stop while one runs
   return tgB("🚀 Boost " + String(pr.bm) + " min", "pb") + "," + tgB("🏖 Away", "pa");
 }
 
-// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "td", "wk", "help") as a new message (msgId 0) or in place
+// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "bs", "td", "wk", "help") as a new message (msgId 0) or in place
 void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
   String t, kb, back = tgB("« Menu", "m");
   bool html = scr == "td" || scr == "wk";
@@ -1701,6 +1746,7 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB("Exhaust −", "e-") + "," + tgB("Exhaust +", "e+"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
+    if (bs.on) kbRow(kb, tgB("💧 Basement", "bs"));
     kbRow(kb, tgB("🔄 Refresh", "st") + "," + back);
   } else if (scr == "b") {
     t = String("🌬 ByPass cond: ") + (ac.on ? "enabled" : "disabled");
@@ -1766,6 +1812,22 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
       if (splRun[i].offSet) kbRow(kb, tgB("Cancel off timer", c + "o:0"));
     }
     kbRow(kb, tgB("🔄 Refresh", "sp:" + String(i)) + "," + tgB("« Split ACs", "sp"));
+  } else if (scr == "bs") {
+    t = String("💧 Basement vent: ") + (bs.on ? "enabled" : "disabled (enable it on the Basement tab of the web UI)");
+    if (bs.on) {
+      t += "\nBasement " + tgBsSen(bsIn);
+      t += "\nOutdoor  " + tgBsSen(bsOut);
+      t += String("\n\nFan: ") + (relayState[BS_RELAY] ? "ON" : "OFF") + " · " + BS_ST[bsSt];
+      if (bsSinceMs) t += " · for " + tgDur((millis() - bsSinceMs) / 1000);
+      t += "\n" + bsWhy;
+      t += "\nToday: " + tgDur(bsDay.sec) + (bs.maxDay ? " (limit " + tgDur(bs.maxDay * 60UL) + ")" : String(""));
+      String m = bsRun ? String("Run") : bs.mode ? String("Off") : String("Auto");
+      t += "\nMode: " + m;
+      kbRow(kb, tgB(m == "Auto" ? "● Auto" : "Auto", "bs:a") + "," + tgB(m == "Off" ? "● Off" : "Off", "bs:o") + "," +
+                tgB((m == "Run" ? "● Run " : "Run ") + String(bs.runMin) + " min", "bs:r"));
+    }
+    kbRow(kb, tgB("🔄 Refresh", "bs") + "," + back);
+    t += tgUpdated();
   } else if (scr == "td" || scr == "wk") {
     t = scr == "td" ? tgReportToday() : tgReportWeek();
     kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
@@ -1782,6 +1844,7 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB("📋 Status", "st"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB("❄️ Split ACs", "sp"));
+    if (bs.on) kbRow(kb, tgB("💧 Basement", "bs"));
     kbRow(kb, tgB("📊 Today", "td") + "," + tgB("📅 Week", "wk"));
     kbRow(kb, tgB("❓ Help", "help"));
   }
@@ -1889,6 +1952,13 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
     scr = "st";
   } else if (d.startsWith("b:")) { toast = tgBypass(d.substring(2), src); scr = "b"; }
   else if (d.startsWith("bh:")) { toast = tgBypass(d.substring(3), src); scr = "bh"; }
+  else if (d.startsWith("bs:")) {
+    char c = d.length() > 3 ? d[3] : 0;
+    String e = c == 'a' || c == 'o' || c == 'r' ? bsSetMode(c == 'a' ? 0 : c == 'o' ? 1 : 2, 0, src.c_str()) : String("");
+    if (!e.length()) bsTick();   // apply now, so the screen shows the new state
+    toast = e.length() ? "Failed: " + e : c == 'a' ? String("Basement fan: Auto") : c == 'o' ? String("Basement fan: Off") : "Basement fan on for " + String(bs.runMin) + " min";
+    scr = "bs";
+  }
   else if (d.startsWith("sp:")) {
     int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
     if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = "This AC is not set up any more"; scr = "sp"; }
@@ -1929,6 +1999,7 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   else if (cmd == "/stop") tgShow(k, chat, 0, "st", tgPreset(0, src));
   else if (cmd == "/bypass") tgShow(k, chat, 0, "b", "");
   else if (cmd == "/split") tgShow(k, chat, 0, "sp", "");
+  else if (cmd == "/basement") tgShow(k, chat, 0, "bs", "");
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
   else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
   else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
@@ -2814,7 +2885,7 @@ bool bsInHours() {
 void bsCount(uint32_t dtMs) {
   if (timeValid()) {
     uint32_t d = dayStartOf(nowT());
-    if (bsDay.day != d) { bsDay.day = d; bsDay.sec = 0; saveBsDay(); }
+    if (bsDay.day != d) { bsDay.day = d; bsDay.sec = 0; saveBsDay(); tnOpen[TN_BSLIM] = false; }
   }
   static uint32_t rest = 0;
   if (relayState[BS_RELAY]) { rest += dtMs; bsDay.sec += rest / 1000; rest %= 1000; }
@@ -2847,6 +2918,8 @@ void bsEval() {
   }
   bool running = relayState[BS_RELAY];
   if (bs.maxDay && bsDay.sec >= bs.maxDay * 60UL) {
+    if (running && bsn.evLim && !tnOpen[TN_BSLIM])
+      tnAlert(TN_BSLIM, "⏱ Basement fan stopped at its daily limit of " + tgDur(bs.maxDay * 60UL) + ", it was " + BS_ST[bsSt] + ": " + bsWhy);
     bsStop(6, "ran " + String(bsDay.sec / 60) + " min today, limit " + String(bs.maxDay) + " min", "Basement vent: daily limit"); return;
   }
   float ti = bsIn.t, hi = bsIn.rh, to = bsOut.t, ho = bsOut.rh;
@@ -3003,6 +3076,36 @@ void bsClear() {
   addLog("Basement history cleared by user");
 }
 
+// Telegram alerts, after every sensor read. RH and cold have 3 % / 1 °C hysteresis.
+void bsNotify() {
+  static uint32_t rhHighMs = 0, senBadMs = 0;
+  uint32_t now = millis();
+  if (!bs.on) { rhHighMs = senBadMs = 0; return; }
+  bool bi = !bsOk(bsIn), bo = !bsOk(bsOut);
+  if (bi || bo) {
+    if (!senBadMs) senBadMs = now;
+    if (bsn.evSen && !tnOpen[TN_BSSEN] && now - senBadMs >= tg.sensMin * 60000UL)
+      tnAlert(TN_BSSEN, String("⚠️ Basement: ") + (bi && bo ? "both sensors" : bi ? "basement sensor" : "outdoor sensor") +
+              " not answering for " + tgDur((now - senBadMs) / 1000) + " (" + (bi ? bsIn.err : bsOut.err) + "), the fan is off");
+  } else {
+    senBadMs = 0;
+    tnClear(TN_BSSEN, "✅ Basement sensors answer again");
+  }
+  if (bi) return;
+  float rh = bsIn.rh, t = bsIn.t;
+  if (rh > bsn.rhMax) {
+    if (!rhHighMs) rhHighMs = now;
+    if (bsn.evRh && !tnOpen[TN_BSRH] && now - rhHighMs >= bsn.rhH * 3600000UL)
+      tnAlert(TN_BSRH, "💧 Basement humidity " + String(rh, 0) + " % for " + tgDur((now - rhHighMs) / 1000) +
+              " (above " + String(bsn.rhMax) + " %) · fan " + BS_ST[bsSt] + ": " + bsWhy);
+  } else if (rh <= bsn.rhMax - 3) {
+    rhHighMs = 0;
+    tnClear(TN_BSRH, "✅ Basement humidity back to " + String(rh, 0) + " %");
+  }
+  if (t < bsn.coldT) { if (bsn.evCold && !tnOpen[TN_BSCOLD]) tnAlert(TN_BSCOLD, "🥶 Basement cold: " + String(t, 1) + " °C (below " + String(bsn.coldT) + " °C)"); }
+  else if (t >= bsn.coldT + 1) tnClear(TN_BSCOLD, "✅ Basement back to " + String(t, 1) + " °C");
+}
+
 // In the loop: sensors every 10 s (only while enabled), then the control; history and run time on every call
 void bsTick() {
   uint32_t ms = millis();
@@ -3017,6 +3120,9 @@ void bsTick() {
     bsReadMs = ms;
     bsReadOne(bsIn, bs.aIn, "basement");
     bsReadOne(bsOut, bs.aOut, "outdoor");
+    bsEval();
+    bsNotify();
+    return;
   }
   bsEval();
 }
@@ -3356,6 +3462,8 @@ void handleConfigGet() {
   j += ",\"frostT\":"; j += tg.frostT; j += ",\"hot\":"; j += tg.evHot; j += ",\"hotT\":"; j += tg.hotT;
   j += ",\"byp\":"; j += tg.evByp; j += ",\"spl\":"; j += tg.evSpl; j += ",\"filt\":"; j += tn.evFilt;
   j += ",\"filtH\":"; j += tn.filtH; j += ",\"health\":"; j += tn.evHealth; j += ",\"rate\":"; j += tg.rate;
+  j += ",\"bsRh\":"; j += bsn.evRh; j += ",\"bsRhMax\":"; j += bsn.rhMax; j += ",\"bsRhH\":"; j += bsn.rhH;
+  j += ",\"bsCold\":"; j += bsn.evCold; j += ",\"bsColdT\":"; j += bsn.coldT; j += ",\"bsLim\":"; j += bsn.evLim; j += ",\"bsSen\":"; j += bsn.evSen;
   j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
   j += "}}}";
   sendJson(j);
@@ -3503,11 +3611,17 @@ void handleConfigSet() {
     t.frostT = num("frostT", -20, 20, 5); t.hotT = num("hotT", 15, 40, 28);
     t.repOn = flag("rep"); t.repAt = num("at", 0, 1439, 1260);
     n2.evFilt = flag("filt"); n2.evHealth = flag("health"); n2.filtH = num("filtH", 100, 9000, 2000);
+    BsTn b2 = bsn;   // basement alerts: own key "bsn"; older pages without these fields keep them
+    if (server.hasArg("bsRh")) {
+      b2.evRh = flag("bsRh"); b2.rhMax = num("bsRhMax", 40, 99, 75); b2.rhH = num("bsRhH", 1, 48, 6);
+      b2.evCold = flag("bsCold"); b2.coldT = num("bsColdT", -10, 20, 5); b2.evLim = flag("bsLim"); b2.evSen = flag("bsSen");
+    }
     bool newTok = strcmp(t.tok, tg.tok) != 0;
     tg = t;
     saveTg();
     tn = n2;
     saveTn();
+    if (memcmp(&b2, &bsn, sizeof bsn)) { bsn = b2; saveBsn(); }
     if (newTok) { tgTls.stop(); tgFresh = true; tgOffset = 0; tgQLen = 0; tgErr = ""; tgErrMs = 0; tgOkMs = 0; tgCmdsDue = true; }
     if (tgRejId && tgChatIdx(tgRejId) >= 0) tgRejId = 0;
     tgBackoff = 0; tgNextMs = millis(); tgPollMs = 0;
