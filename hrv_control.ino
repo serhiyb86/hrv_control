@@ -3625,7 +3625,7 @@ String nameArg(const char *k, String &err) {
 
 void handleSplitGet() {
   String j; j.reserve(3500);
-  j += "{\"max\":"; j += SPL_MAX; j += ",\"acRelay\":"; j += ac.on ? 1 : 0;
+  j += "{\"max\":"; j += SPL_MAX; j += ",\"acRelay\":"; j += ac.on ? 1 : 0; j += ",\"bsRelay\":"; j += bs.on ? 1 : 0;
   j += ",\"free\":[";
   bool first = true;
   for (int r = 1; r <= 8; r++) if (!relayTaken(r, -1)) { if (!first) j += ','; j += r; first = false; }
@@ -4193,7 +4193,8 @@ void handleBsMode() {
   if (e.length()) sendErr(e); else sendOk();
 }
 
-// GET /api/bs/hist?range=today|yday|week|month|year: points [t, T in, RH in, T out, RH out (x10), fan %, state, RH in min, max]
+// GET /api/bs/hist?range=today|yday|week|month|year: points [t, T in, RH in, T out, RH out (x10), fan s, recorded s, state,
+// RH in min, max (x10)], only slots with data. year: one point per day.
 void handleBsHist() {
   if (!timeValid()) { sendErr("time not synced yet"); return; }
   if (!fsOk) { sendErr("file system not available"); return; }
@@ -4219,8 +4220,7 @@ void handleBsHist() {
     first = false;
     c += '['; c += cur.t;
     for (int k = 0; k < 4; k++) { c += ','; if (cur.n[k]) c += (int)lround(cur.s[k] / cur.n[k]); else c += "null"; }
-    c += ','; c += cur.slotS ? (int)lround(100.0 * cur.runS / cur.slotS) : 0;
-    c += ','; c += cur.st;
+    c += ','; c += cur.runS; c += ','; c += cur.slotS; c += ','; c += cur.st;
     c += ','; if (cur.mn != NOVAL) c += cur.mn; else c += "null";
     c += ','; if (cur.mx != NOVAL) c += cur.mx; else c += "null";
     c += ']';
