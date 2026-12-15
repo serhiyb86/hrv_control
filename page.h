@@ -73,7 +73,7 @@ input[type=number]{width:80px}
 .bar>div{height:100%;background:var(--acc)}
 .bypass-vis{font-size:12px;color:var(--mut);margin-top:4px}
 /* ---- energy charts ---- */
-#energy,#dbg{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
+#energy,#dbg,#bsmt{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
  --series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#eda100}
 .ev-seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden}
 .ev-seg button{border:0;background:#fff;padding:6px 12px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
@@ -143,6 +143,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <button data-t="settings">Unit settings</button>
   <button data-t="auto">Automation</button>
   <button data-t="splits">Split ACs</button>
+  <button data-t="bsmt">Basement</button>
   <button data-t="energy">Energy</button>
   <button data-t="hp">Heat pump</button>
   <button data-t="tg">Telegram</button>
@@ -251,6 +252,100 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     IR is one-way: the controller shows the last command it sent. Changes made with the handheld remote are not seen; use <b>Send again</b> to bring an AC back to the shown state.</div>
   <div class="grid" id="splGrid"></div>
   <div class="row" style="margin-top:12px"><button class="btn" id="splAddBtn" onclick="splAdd()">+ Add air conditioner</button> <span class="mut" id="splFree"></span></div>
+</section>
+
+<!-- ================= BASEMENT VENT ================= -->
+<section class="tab" id="bsmt">
+  <div class="note warn" id="bsMsgTop" style="display:none"></div>
+  <div class="temps" id="bsCards"></div>
+  <div class="card" style="margin-top:12px">
+    <h3>Basement fan <span class="reg">relay 8</span></h3>
+    <div class="row"><span class="flag" id="bsStFlag">—</span> <span id="bsWhy" class="mut"></span></div>
+    <div class="row" style="margin-top:10px">
+      <div class="seg" id="bsMode"><button data-m="auto">Auto</button><button data-m="off">Off</button><button data-m="run">Run <span id="bsRunLbl">60</span> min</button></div>
+      <span class="mut" id="bsRunTxt"></span>
+    </div>
+    <div class="mut" style="margin-top:6px">Auto runs the fan by the goals below. Off keeps it off until Auto is pressed again. Run turns it on for a while whatever the sensors say, then goes back to Auto.</div>
+  </div>
+
+  <div class="row" style="justify-content:space-between;margin-top:12px">
+    <div class="ev-seg" id="bsRange">
+      <button data-r="today" class="on">Today</button><button data-r="yday">Yesterday</button>
+      <button data-r="week">Week</button><button data-r="month">Month</button><button data-r="year">Year</button>
+    </div>
+    <div class="row" style="margin:0">
+      <span class="mut" id="bsStore"></span>
+      <button class="btn dng" onclick="bsClear()">Clear basement history</button>
+    </div>
+  </div>
+  <div class="note warn" id="bsMsg" style="display:none"></div>
+  <div class="card">
+    <h3>Humidity <span class="row" style="margin:0;gap:10px"><span class="mut" style="text-transform:none;letter-spacing:0" id="bsHumSub"></span>
+      <span class="ev-seg" id="bsHumSel"><button data-h="rh" class="on">RH %</button><button data-h="ah">AH g/m³</button></span></span></h3>
+    <div class="ev-legend" id="bsHumLeg"></div>
+    <div class="ev-chart" id="bsHum"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Temperature <span class="mut" style="text-transform:none;letter-spacing:0" id="bsTempSub"></span></h3>
+    <div class="ev-legend" id="bsTempLeg"></div>
+    <div class="ev-chart" id="bsTemp"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Statistics <span class="mut" style="text-transform:none;letter-spacing:0" id="bsStSub"></span></h3>
+    <div id="bsStats"></div>
+  </div>
+
+  <div class="grid" style="margin-top:12px">
+    <div class="card">
+      <h3>Goals</h3>
+      <div class="row"><label class="switch"><input type="checkbox" id="bsOn"><span class="slider"></span></label> <b>Enabled</b></div>
+      <div class="note warn" id="bsSplWarn" style="display:none">Relay 8 is used by a split AC. Move that AC to another relay on the Split ACs tab before enabling.</div>
+      <table style="margin-top:8px">
+        <tr><td colspan="2"><label><input type="checkbox" id="bsDry"> <b>Drying</b></label></td></tr>
+        <tr><td>Basement humidity above</td><td><input type="number" id="bsRhTgt" min="30" max="90"> % RH</td></tr>
+        <tr><td>Stop when it is down by</td><td><input type="number" id="bsRhHyst" min="1" max="20"> %</td></tr>
+        <tr><td>Outdoor air drier by at least</td><td><input type="number" id="bsDAH" min="0.2" max="5" step="0.1"> g/m³</td></tr>
+        <tr><td>Hysteresis</td><td><input type="number" id="bsDHyst" min="0.1" max="3" step="0.1"> g/m³</td></tr>
+        <tr><td colspan="2" style="padding-top:12px"><label><input type="checkbox" id="bsTempOn"> <b>Temperature</b></label></td></tr>
+        <tr><td>Keep the basement between</td><td style="white-space:nowrap"><input type="number" id="bsTLo" min="0" max="25" style="width:60px"> – <input type="number" id="bsTHi" min="5" max="35" style="width:60px"> °C</td></tr>
+        <tr><td>Outdoor cooler / warmer by at least</td><td><input type="number" id="bsDT" min="1" max="15"> °C</td></tr>
+        <tr><td>Hysteresis</td><td><input type="number" id="bsTHyst" min="0" max="5"> °C</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Drying: ON when the basement RH is above the target and the outdoor air holds less water (absolute humidity, AH) by the margin.
+        It does not run when the outdoor air would take the basement below or above the temperature range.<br>
+        Temperature: cools with cooler outdoor air above the range, warms with warmer outdoor air below it, but only with outdoor air that is drier than the basement air,
+        so warm summer air never condenses on cold walls.</div>
+      <div class="row"><button class="btn pri" onclick="saveBs()">Save</button></div>
+    </div>
+    <div class="card">
+      <h3>Limits</h3>
+      <table>
+        <tr><td>Outdoor not below</td><td><input type="number" id="bsToMin" min="-30" max="20"> °C</td></tr>
+        <tr><td>Min on / off time</td><td><input type="number" id="bsHold" min="0" max="240"> min</td></tr>
+        <tr><td>Max run per day</td><td><input type="number" id="bsMaxDay" min="0" max="1440" step="10"> min <span class="mut">0 = no limit</span></td></tr>
+        <tr><td><label><input type="checkbox" id="bsHrs" onchange="bsHrsUi()"> Only between</label></td>
+          <td style="white-space:nowrap"><input type="time" id="bsFrom"> – <input type="time" id="bsTo"></td></tr>
+        <tr><td>Run button</td><td><input type="number" id="bsRunMin" min="5" max="480" step="5"> min</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">The relay opens on a sensor error, when the vent is disabled and after a controller restart. Relay 8 is locked on the Relays page and for split ACs while this is enabled.</div>
+      <div class="row"><button class="btn pri" onclick="saveBs()">Save</button></div>
+    </div>
+    <div class="card">
+      <h3>Sensors <span class="reg">RS485</span></h3>
+      <table>
+        <tr><td>Basement sensor address</td><td><input type="number" id="bsAIn" min="1" max="247"></td></tr>
+        <tr><td>Outdoor sensor address</td><td><input type="number" id="bsAOut" min="1" max="247"></td></tr>
+        <tr><td>Read with</td><td><select id="bsFc"><option value="4">FC04 input registers</option><option value="3">FC03 holding registers</option></select></td></tr>
+        <tr><td>Temperature register</td><td><input type="number" id="bsReg" min="0" max="65535"> <span class="mut">humidity is the next one</span></td></tr>
+      </table>
+      <div id="bsSenTbl" style="margin-top:8px"></div>
+      <div class="note" style="margin-bottom:0">XY-MD02 / SHT20 type sensors on the same A/B pair as the HRV. They must use the HRV's line settings (4800 8N1) and an address of their own (not 14).
+        Set address and baud once from a PC with a USB-RS485 adapter; the controller only reads them, every 10 s while the vent is enabled.</div>
+      <div class="row"><button class="btn pri" onclick="saveBs()">Save</button></div>
+    </div>
+  </div>
+  <div class="mut" style="margin-top:8px">History: one record per 5 minutes (31 days) and one per day (10 years), written while the vent is enabled and the controller knows the time.
+    Shaded columns in the charts show when the fan ran.</div>
 </section>
 
 <!-- ================= SETTINGS ================= -->
@@ -716,6 +811,7 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
  if(t=='settings')renderSettings();
  if(t=='energy')loadEnergy();
  if(t=='dbg')loadDbg();
+ if(t=='bsmt')loadBs();
  if(t=='splits')loadSplits();
  if(t=='tg')loadTg();
  if(t=='adv'){renderRegs();loadLog();loadStorageTbl()}}
@@ -939,7 +1035,7 @@ function renderSplits(){if(!SPL)return;
   if(document.activeElement&&$('splGrid').contains(document.activeElement)&&document.activeElement.matches('input[type=text],input[type=time],select'))return;
   $('splGrid').innerHTML=SPL.list.map(splCard).join('');
   $('splAddBtn').disabled=!SPL.free.length;
-  $('splFree').textContent=SPL.free.length?`Free relays: ${SPL.free.join(', ')}`:'All relays are in use'+(SPL.acRelay?' (relay 1 is used by ByPass cond)':'')}
+  $('splFree').textContent=SPL.free.length?`Free relays: ${SPL.free.join(', ')}`:'All relays are in use'+(SPL.acRelay||SPL.bsRelay?' ('+[SPL.acRelay?'relay 1 is used by ByPass cond':'',SPL.bsRelay?'relay 8 by Basement vent':''].filter(x=>x).join(', ')+')':'')}
 function splCard(u){const id=u.id,s=u.st,on=u.kind==1&&!!s.on,dis=on?'':'disabled';
   let h=`<div class="card"><h3>${esc(u.name)} <span class="reg">relay ${u.relay}${u.kind==1?' · '+esc(u.proto):u.kind==2?' · recorded':''}</span></h3>`;
   if(!u.kind)h+=`<div class="note warn" style="margin-top:0">IR not set up. Open Settings below and scan the remote, or copy the IR settings from another air conditioner.</div>`;
@@ -1417,6 +1513,144 @@ async function ddSave(){const s=+$('ddSrc').value,name=$('ddName').value.trim();
   if(done(await call('/api/config',q),DD.src>=0?'Channel saved':'Channel added')){ddClose();loadDbg()}}
 setInterval(()=>{if(TAB=='dbg'&&!document.hidden)loadDbgLive()},3000);
 setInterval(()=>{if(TAB=='dbg'&&!document.hidden)loadDbg()},60000);
+// ---------- basement vent ----------
+// /api/bs: st 0 disabled 1 off 2 waiting 3 drying 4 cooling 5 warming 6 blocked 7 manual run; in / out = sensors; cfg = settings
+// /api/bs/hist: pts [t, T in, RH in, T out, RH out (x10), fan s, recorded s, state, RH in min, max], only slots with data
+const BS={range:'today',data:null,live:null,hum:localStorage.getItem('bsHum')||'rh'};
+const BS_TXT={today:'today',yday:'yesterday',week:'last 7 days',month:'last 31 days',year:'last 12 months'};
+const BS_CLS={0:'',1:'',2:'',3:'on',4:'on',5:'on',6:'warn',7:'on'};
+const BS_IN='var(--series-1)',BS_OUT='var(--series-2)',BS_FAN='var(--series-3)';
+const bsAh=(t,rh)=>t==null||rh==null?null:216.7*(rh/100*6.112*Math.exp(17.62*t/(243.12+t)))/(273.15+t);
+const bsF=(v,d)=>v==null?'--':v.toFixed(d);
+async function loadBs(fill=true){const [l,h]=await Promise.all([get('/api/bs'),get('/api/bs/hist',{range:BS.range})]);
+  if(l&&l.cfg){BS.live=l;renderBsLive();if(fill)fillBsCfg()}
+  BS.data=h&&h.pts?h:null;$('bsMsg').style.display=BS.data?'none':'block';
+  if(!BS.data)$('bsMsg').textContent='History not available: '+(h&&h.err||'error')+'. It is recorded only while the vent is enabled and the controller knows the time (NTP).';
+  renderBsCharts();loadBsStore()}
+async function loadBsLive(){const l=await get('/api/bs');if(l&&l.cfg){BS.live=l;renderBsLive()}}
+async function loadBsStore(){const s=await get('/api/storage');$('bsStore').textContent=s.ok?'Basement history '+kb(stoSum(s,['/bsm','/bsd'])):''}
+function bsSenTile(name,s,on,color){const t=evEl('div','t'),ok=s.t!=null&&s.rh!=null;
+  t.innerHTML=`<div class="lbl"><span><span class="ev-key" style="background:${color}"></span> ${name}</span><span class="reg">addr ${s.addr}</span></div>`+
+    `<div class="big">${ok?s.t.toFixed(1):'--'}<span class="unit">°C</span></div>`+
+    (ok?`<div class="mut"><b style="color:var(--ink)">${Math.round(s.rh)} %</b> RH · AH ${s.ah.toFixed(1)} g/m³ · dew point ${bsF(s.dp,1)} °C</div>`
+      :`<div class="mut${on?' errtxt':''}">${on?'Sensor: '+esc(s.err||'no value'):'not read while the vent is disabled'}</div>`);
+  return t}
+function renderBsLive(){const l=BS.live,c=l.cfg,run=l.relay==1;
+  const fan=evEl('div','t');
+  fan.innerHTML=`<div class="lbl"><span>Fan</span><span class="reg">relay 8</span></div><div class="big${run?' on':''}">${run?'ON':'OFF'}</div>`+
+    `<div class="mut">${esc(l.stn)}${l.ago>=0?' · for '+dur(l.ago):''}</div>`;
+  const day=evEl('div','t');
+  day.innerHTML=`<div class="lbl"><span>Fan today</span></div><div class="big">${dbgDur(l.day*60)}</div>`+
+    `<div class="mut">${c.maxDay?'limit '+dbgDur(c.maxDay*60):'no daily limit'}</div>`;
+  $('bsCards').replaceChildren(bsSenTile('Basement',l.in,l.on,BS_IN),bsSenTile('Outdoor',l.out,l.on,BS_OUT),fan,day);
+  const top=!l.on?'The basement vent is disabled. Switch it on under Goals below.':l.splRelay?'Relay 8 is used by a split AC.':'';
+  $('bsMsgTop').style.display=top?'block':'none';$('bsMsgTop').textContent=top;
+  $('bsStFlag').className='flag '+(BS_CLS[l.st]||'');$('bsStFlag').textContent=l.stn[0].toUpperCase()+l.stn.slice(1);
+  $('bsWhy').textContent=l.st?l.why:'';
+  const m=l.run>0?'run':l.mode?'off':'auto';
+  [...$('bsMode').children].forEach(b=>{b.classList.toggle('on',b.dataset.m==m);b.disabled=!l.on});
+  $('bsRunLbl').textContent=c.runMin;
+  $('bsRunTxt').textContent=l.run>0?`by hand, ${dbgDur(l.run)} left`:'';
+  $('bsSplWarn').style.display=l.splRelay&&!l.on?'block':'none';
+  const sr=(n,s)=>`<tr><td>${n} <span class="reg">${s.addr}</span></td><td>${s.okc}</td><td>${s.errc}</td><td>${s.age>=0?dur(s.age)+' ago':'never'}</td><td class="${s.err?'errtxt':''}">${esc(s.err||'ok')}</td></tr>`;
+  $('bsSenTbl').innerHTML=`<table><tr><th>Sensor</th><th>Reads OK</th><th>Errors</th><th>Last value</th><th>State</th></tr>${sr('Basement',l.in)}${sr('Outdoor',l.out)}</table>`}
+function fillBsCfg(){const c=BS.live.cfg,v=(id,x)=>$(id).value=x;
+  $('bsOn').checked=!!c.on;$('bsDry').checked=!!c.dry;$('bsTempOn').checked=!!c.temp;$('bsHrs').checked=!!c.hrs;
+  v('bsRhTgt',c.rhTgt);v('bsRhHyst',c.rhHyst);v('bsDAH',c.dAH);v('bsDHyst',c.dHyst);v('bsTLo',c.tLo);v('bsTHi',c.tHi);v('bsDT',c.dT);
+  v('bsTHyst',c.tHyst);v('bsToMin',c.toMin);v('bsHold',c.hold);v('bsMaxDay',c.maxDay);v('bsRunMin',c.runMin);
+  v('bsFrom',hm(c.from));v('bsTo',hm(c.to));v('bsAIn',c.aIn);v('bsAOut',c.aOut);v('bsFc',c.fc);v('bsReg',c.reg);bsHrsUi()}
+function bsHrsUi(){$('bsFrom').disabled=$('bsTo').disabled=!$('bsHrs').checked}
+async function saveBs(){const n=id=>$(id).value,f=id=>$(id).checked?1:0;
+  const q={section:'bs',on:f('bsOn'),dry:f('bsDry'),temp:f('bsTempOn'),hrs:f('bsHrs'),rhTgt:n('bsRhTgt'),rhHyst:n('bsRhHyst'),dAH:n('bsDAH'),dHyst:n('bsDHyst'),
+    tLo:n('bsTLo'),tHi:n('bsTHi'),dT:n('bsDT'),tHyst:n('bsTHyst'),toMin:n('bsToMin'),hold:n('bsHold'),maxDay:n('bsMaxDay'),runMin:n('bsRunMin'),
+    from:toMin(n('bsFrom')),to:toMin(n('bsTo')),aIn:n('bsAIn'),aOut:n('bsAOut'),fc:n('bsFc'),reg:n('bsReg')};
+  if(done(await call('/api/config',q),'Basement vent saved'))loadBs()}
+$('bsMode').onclick=async e=>{const b=e.target.closest('button');if(!b||b.disabled)return;
+  if(done(await call('/api/bs/mode',{m:b.dataset.m}),b.dataset.m=='run'?'Fan on':'Mode: '+b.dataset.m))loadBsLive()};
+$('bsRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;BS.range=r;
+  [...$('bsRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadBs()};
+$('bsHumSel').onclick=e=>{const h=e.target.dataset.h;if(!h)return;BS.hum=h;localStorage.setItem('bsHum',h);renderBsCharts()};
+async function bsClear(){
+  if(!confirm('Delete all basement history on the controller? The settings stay. This cannot be undone.'))return;
+  if(done(await call('/api/bs/clear'),'Basement history cleared'))loadBs()}
+// slot grid: index = (t - t0) / step (days for the year, rounded: a day can have 23 or 25 hours)
+function bsGrid(d){const n=Math.round((d.t1-d.t0)/d.step),G=Array(n).fill(null);
+  for(const p of d.pts){const i=Math.round((p[0]-d.t0)/d.step);if(i>=0&&i<n)G[i]=p}return G}
+const bsSlotT=(d,G,i)=>G[i]?G[i][0]:d.t0+i*d.step;
+function bsTicks(d,G){const r=[],n=G.length;
+  for(let i=0;i<=n;i++){const t=new Date((i<n?bsSlotT(d,G,i):d.t1)*1000),h=t.getHours();
+    if(d.range=='year'){if(t.getDate()==1)r.push({i,l:t.toLocaleString('en-GB',{month:'short'})});continue}
+    if(t.getMinutes())continue;
+    if(d.step==300){if(h%3==0)r.push({i,l:h==0&&i?'24:00':String(h).padStart(2,'0')+':00'})}
+    else if(h==0)r.push({i,l:t.toLocaleString('en-GB',d.range=='week'?{weekday:'short',day:'numeric'}:{day:'numeric',month:'short'})})}
+  if(d.range=='month'){const k=Math.ceil(r.length/8);return r.filter((_,j)=>j%k==0)}
+  return r}
+function bsSlotTxt(d,G,i){const t=bsSlotT(d,G,i)*1000,o=(t,x)=>new Date(t).toLocaleString('en-GB',x),hh={hour:'2-digit',minute:'2-digit'};
+  if(d.range=='year')return o(t,{weekday:'short',day:'numeric',month:'short',year:'numeric'});
+  return o(t,{weekday:'short',day:'numeric',month:'short'})+', '+o(t,hh)+'–'+o(t+d.step*1000,hh)}
+// o: series [{name,color,v[],dash}], unit, dec, refs [{v,label}]
+function bsChart(el,d,G,o){const n=G.length;
+  const all=o.series.flatMap(s=>s.v).filter(v=>v!=null);
+  if(!all.length){evEmpty(el,'No data for this period yet');return}
+  for(const r of o.refs||[])all.push(r.v);
+  const W=960,H=230,ml=44,mr=16,mt=12,mb=26,iw=W-ml-mr,ih=H-mt-mb,sw=iw/n;
+  const tk=evTicks(Math.min(...all),Math.max(...all),4),lo=tk[0],hi=tk[tk.length-1],X=i=>ml+(i+.5)*sw,Y=v=>mt+ih-(v-lo)/(hi-lo)*ih;
+  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${o.aria}, ${BS_TXT[d.range]}">`;
+  G.forEach((p,i)=>{if(p&&p[5]>0)s+=`<rect x="${ml+i*sw}" y="${mt}" width="${Math.max(1,sw)+.3}" height="${ih}" fill="${BS_FAN}" opacity="${(.08+.22*Math.min(1,p[5]/p[6])).toFixed(2)}"/>`});
+  for(const v of tk)s+=`<line x1="${ml}" x2="${ml+iw}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${ml-8}" y="${Y(v)+4}" text-anchor="end">${v}${o.unit}</text>`;
+  for(const k of bsTicks(d,G)){const x=ml+k.i*sw,a=d.step==300?(k.i==0?'start':k.i==n?'end':'middle'):(k.i>n*.93?'end':'start');
+    s+=`<line x1="${x}" x2="${x}" y1="${mt}" y2="${mt+ih}" stroke="var(--grid)"/><text x="${a=='start'&&d.step>300?x+4:x}" y="${H-6}" text-anchor="${a}">${k.l}</text>`}
+  for(const r of o.refs||[])s+=`<line x1="${ml}" x2="${ml+iw}" y1="${Y(r.v)}" y2="${Y(r.v)}" stroke="var(--text-secondary)" stroke-dasharray="5 4"/>`+
+    `<text x="${ml+iw-4}" y="${Y(r.v)-5}" text-anchor="end">${r.label}</text>`;
+  for(const se of o.series){let p='',pen=false;
+    se.v.forEach((v,i)=>{if(v==null){pen=false;return}p+=(pen?'L':'M')+X(i).toFixed(1)+','+Y(v).toFixed(1);pen=true});
+    s+=`<path d="${p}" fill="none" stroke="${se.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"${se.dash?' stroke-dasharray="6 4"':''}/>`}
+  const nowI=d.range=='year'?-1:(d.now-d.t0)/d.step;
+  if(nowI>0&&nowI<n)s+=`<line x1="${ml+nowI*sw}" x2="${ml+nowI*sw}" y1="${mt}" y2="${mt+ih}" stroke="var(--text-secondary)" stroke-dasharray="4 4"/>`;
+  s+=`<line class="xh" x1="0" x2="0" y1="${mt}" y2="${mt+ih}" stroke="var(--text-secondary)" visibility="hidden"/>`+
+     o.series.map((se,k)=>`<circle class="dt" data-k="${k}" r="4" fill="${se.color}" stroke="var(--surface-1)" stroke-width="2" visibility="hidden"/>`).join('')+
+     `<rect x="${ml}" y="${mt}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
+  el.innerHTML=s;const tip=evEl('div','ev-tip');el.append(tip);
+  const svg=el.querySelector('svg'),xh=svg.querySelector('.xh'),dots=[...svg.querySelectorAll('.dt')];
+  svg.onpointermove=e=>{const r=svg.getBoundingClientRect(),sx=(e.clientX-r.left)*W/r.width,i=Math.max(0,Math.min(n-1,Math.floor((sx-ml)/sw))),x=X(i),q=G[i];
+    xh.setAttribute('x1',x);xh.setAttribute('x2',x);xh.setAttribute('visibility','visible');
+    dots.forEach((c,k)=>{const v=o.series[k].v[i];if(v!=null){c.setAttribute('cx',x);c.setAttribute('cy',Y(v));c.setAttribute('visibility','visible')}else c.setAttribute('visibility','hidden')});
+    const rows=[evEl('div','h',bsSlotTxt(d,G,i))];
+    if(!q)rows.push(evTipRow('transparent','No data','—'));
+    else{o.series.forEach(se=>{const v=se.v[i];rows.push(evTipRow(se.color,se.name,v==null?'—':v.toFixed(o.dec)+' '+o.unit.trim()))});
+      if(o.extra)o.extra(q).forEach(x=>rows.push(x));
+      rows.push(evTipRow(BS_FAN,'Fan',q[5]?dbgDur(q[5])+(q[6]>q[5]?' of '+dbgDur(q[6]):''):'off',1))}
+    tip.replaceChildren(...rows);evPlaceTip(tip,svg,x,W)};
+  svg.onpointerleave=()=>{tip.style.display='none';xh.setAttribute('visibility','hidden');dots.forEach(c=>c.setAttribute('visibility','hidden'))}}
+function renderBsCharts(){const d=BS.data,c=BS.live&&BS.live.cfg;
+  [...$('bsHumSel').children].forEach(b=>b.classList.toggle('on',b.dataset.h==BS.hum));
+  if(!d){for(const id of ['bsHum','bsTemp'])evEmpty($(id),'No data');$('bsStats').replaceChildren();return}
+  const G=bsGrid(d),col=k=>G.map(p=>p&&p[k]!=null?p[k]/10:null),ti=col(1),hi=col(2),to=col(3),ho=col(4);
+  const step=d.range=='year'?'daily':d.step==300?'5-minute':d.step==1800?'30-minute':'3-hour';
+  $('bsHumSub').textContent=$('bsTempSub').textContent=step+' averages';
+  const fanLeg={name:'Fan running',color:BS_FAN,box:1};
+  if(BS.hum=='ah'){const ai=G.map((_,i)=>bsAh(ti[i],hi[i])),ao=G.map((_,i)=>bsAh(to[i],ho[i]));
+    evLegend('bsHumLeg',[{name:'Basement AH',color:BS_IN},{name:'Outdoor AH',color:BS_OUT},fanLeg]);
+    bsChart($('bsHum'),d,G,{aria:'Absolute humidity',unit:' g/m³',dec:1,series:[{name:'Basement',color:BS_IN,v:ai},{name:'Outdoor',color:BS_OUT,v:ao}]})}
+  else{evLegend('bsHumLeg',[{name:'Basement RH',color:BS_IN},{name:'Outdoor RH',color:BS_OUT},fanLeg].concat(c&&c.dry?[{name:'Target',color:'var(--text-secondary)',dash:1}]:[]));
+    bsChart($('bsHum'),d,G,{aria:'Relative humidity',unit:' %',dec:0,refs:c&&c.dry?[{v:c.rhTgt,label:'target '+c.rhTgt+' %'}]:[],
+      series:[{name:'Basement',color:BS_IN,v:hi},{name:'Outdoor',color:BS_OUT,v:ho}],
+      extra:q=>d.step>300&&q[8]!=null?[evTipRow('transparent','Basement min / max',`${Math.round(q[8]/10)} / ${Math.round(q[9]/10)} %`)]:[]})}
+  evLegend('bsTempLeg',[{name:'Basement',color:BS_IN},{name:'Outdoor',color:BS_OUT},fanLeg].concat(c&&c.temp?[{name:'Range',color:'var(--text-secondary)',dash:1}]:[]));
+  bsChart($('bsTemp'),d,G,{aria:'Temperature',unit:'°',dec:1,refs:c&&c.temp?[{v:c.tLo,label:c.tLo+' °C'},{v:c.tHi,label:c.tHi+' °C'}]:[],
+    series:[{name:'Basement',color:BS_IN,v:ti},{name:'Outdoor',color:BS_OUT,v:to}]});
+  renderBsStats(d)}
+function renderBsStats(d){const P=d.pts;$('bsStSub').textContent=BS_TXT[d.range];
+  const st=k=>{let lo=null,hi=null,s=0,w=0;for(const p of P){if(p[k]==null)continue;const v=p[k]/10,mn=k==2&&p[8]!=null?p[8]/10:v,mx=k==2&&p[9]!=null?p[9]/10:v;
+    lo=lo==null?mn:Math.min(lo,mn);hi=hi==null?mx:Math.max(hi,mx);s+=v*p[6];w+=p[6]}return{lo,hi,avg:w?s/w:null}};
+  const row=(n,k,u,dec,color)=>{const x=st(k),f=v=>v==null?'—':v.toFixed(dec)+' '+u;
+    return`<tr><td><span class="ev-key" style="background:${color}"></span> ${n}</td><td>${f(x.lo)}</td><td>${f(x.avg)}</td><td>${f(x.hi)}</td></tr>`};
+  const run=P.reduce((a,p)=>a+p[5],0),rec=P.reduce((a,p)=>a+p[6],0);
+  $('bsStats').innerHTML=`<table><tr><th></th><th>Min</th><th>Average</th><th>Max</th></tr>`+
+    row('Basement humidity',2,'%',0,BS_IN)+row('Outdoor humidity',4,'%',0,BS_OUT)+row('Basement temperature',1,'°C',1,BS_IN)+row('Outdoor temperature',3,'°C',1,BS_OUT)+
+    `</table><div class="row" style="margin-top:8px">Fan ran <b>${dbgDur(run)}</b> <span class="mut">${rec?Math.round(100*run/rec)+' % of the recorded time':''}</span></div>`}
+setInterval(()=>{if(TAB=='bsmt'&&!document.hidden)loadBsLive()},3000);
+setInterval(()=>{if(TAB=='bsmt'&&!document.hidden)loadBs(false)},60000);   // keeps the settings being edited
 
 // ---------- telegram ----------
 const TGMAX=10;
