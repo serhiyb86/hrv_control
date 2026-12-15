@@ -83,5 +83,5 @@ Time zone is Europe/Kyiv (`TZ_INFO`). NTP servers include an IP literal so time 
 
 1. ~~Use the bypass as air conditioning~~ — done (ByPass cond mode, issue #2)
 2. ~~Control air conditioners over IR~~ — done (Split ACs tab; up to 8, one per relay)
-3. Basement ventilation — firmware and Basement tab done (issue #12), Telegram next
+3. ~~Basement ventilation~~ — done (Basement tab, relay 8, issue #12)
 4. Telegram bot
