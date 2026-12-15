@@ -55,6 +55,12 @@ arduino-cli upload  --fqbn esp32:esp32:nodemcu-32s -p COMx .
 arduino-cli monitor -p COMx -c baudrate=115200
 ```
 
+Or compile and flash in one step:
+
+```bash
+arduino-cli compile --upload -p COMx --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .
+```
+
 With `boards.local.txt` in place, `--build-property ...` can be left out. Close the IDE's Serial Monitor before uploading from the CLI (and the other way round): only one program can hold the COM port.
 
 # Telegram bot
