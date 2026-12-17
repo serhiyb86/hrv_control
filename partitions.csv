@@ -1,9 +1,11 @@
 # Name,   Type, SubType, Offset,  Size, Flags
-# The core's default.csv with one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used).
-# nvs and spiffs (LittleFS) keep their offsets and sizes, so settings, history and recorded IR commands survive.
-# Compile with --build-property upload.maximum_size=2621440 (the board definition still says 1.25 MB).
+# One 1.625 MB app (OTA is not used) and a partition of its own for the heat pump history (#10, LittleFS label "wpm").
+# nvs and spiffs (main LittleFS) keep their offsets and sizes, so settings, history and recorded IR commands survive.
+# Compile with --build-property upload.maximum_size=1703936: a bigger sketch then fails to build instead of
+# overwriting the heat pump history.
 nvs,      data, nvs,     0x9000,  0x5000,
 otadata,  data, ota,     0xe000,  0x2000,
-app0,     app,  ota_0,   0x10000, 0x280000,
+app0,     app,  ota_0,   0x10000, 0x1A0000,
+wpm,      data, spiffs,  0x1B0000,0xE0000,
 spiffs,   data, spiffs,  0x290000,0x160000,
 coredump, data, coredump,0x3F0000,0x10000,

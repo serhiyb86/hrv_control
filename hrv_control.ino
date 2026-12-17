@@ -297,15 +297,40 @@ typedef std::function<void(const BsRec &)> BsRecCb;
 // Heat pump manager (#10): Dimplex WPM (Carel pCO2, software H) on the HRV RS485 bus, same baud rate, own address.
 // Read-only so far. Own NVS key "wpm". Register / coil numbers are the ones in docs/WPM_modbus.md; ofs is added to get
 // the address on the wire (0 or -1, settled at commissioning). ts: temperatures int16 x0.1 (0) or x1 (1).
-const uint32_t WPM_MAGIC = 0x57504D31;   // "WPM1"
+// flow = heating water flow m³/h (0 = no heat estimate), kw = compressor electric power kW (both for the ≈ estimates).
+const uint32_t WPM_MAGIC = 0x57504D32;   // "WPM2" (WPM1 had no flow / kw)
 const int WPM_NR = 240, WPM_NC = 128;    // registers 0..239 and coils 0..127 are kept
-struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; };   // blk = max registers per request, poll s
+struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; };   // blk = max registers per request, poll s
+// History on the "wpm" partition (own LittleFS): /m/YYYYMMDD.bin minutes (8 days), /h/YYYYMM.bin hours (12 months),
+// /d/YYYY.bin days (5 years), /e/YYYYMM.bin state changes (3 months, at most 200 a day). Recorded while the WPM
+// answers and the time is valid. tp = outdoor, flow, return, return setpoint, hot water, brine out (°C x10, NOVAL);
+// comp = s compressor on, heat / dhw = s of it for heating / hot water, lock = s locked or with a fault, wh = ≈ heat.
+const int WPM_NT = 6;
+const uint8_t WPM_TREG[WPM_NT] = {27, 31, 29, 28, 30, 41};
+struct __attribute__((packed)) WpmMin  { uint32_t t; int16_t tp[WPM_NT]; uint8_t st, comp, starts, heat, dhw, lock; uint16_t wh; };   // 24 B, wh 0.1 Wh
+struct __attribute__((packed)) WpmHour { uint32_t t; int16_t tp[WPM_NT]; uint16_t comp, heat, dhw, lock; uint8_t starts, n; uint16_t wh; };   // 28 B, wh Wh, n minutes
+// Day: oMin / oMax from the hour averages; lock in minutes; maxH = most starts in one hour; el = ≈ compressor energy;
+// hrs = run hour counters R64, R66, R68, R69 at the end of the day (0xFFFF = not known), n = minutes recorded
+struct __attribute__((packed)) WpmDay  { uint32_t t; int16_t tp[WPM_NT], oMin, oMax; uint32_t comp, heat, dhw; uint16_t lock, starts;
+                                          uint8_t maxH, res; uint32_t wh, el; uint16_t hrs[4], n; };                                 // 56 B
+struct __attribute__((packed)) WpmEv   { uint32_t t; uint8_t st, flt, lock, res; };   // 8 B; st 255 = link lost
+static_assert(sizeof(WpmMin) == 24 && sizeof(WpmHour) == 28 && sizeof(WpmDay) == 56 && sizeof(WpmEv) == 8, "heat pump record layout is stored in files");
+struct WpmAcc { uint32_t t; float ts[WPM_NT]; uint16_t tn[WPM_NT]; float comp, heat, dhw, lock; double wh; uint8_t starts, st; };   // minute being built
+typedef std::function<void(const WpmMin &)> WpmMinCb;
+typedef std::function<void(const WpmHour &)> WpmHourCb;
+typedef std::function<void(const WpmDay &)> WpmDayCb;
 struct WpmRange { uint8_t coil; uint16_t lo, hi; uint8_t slow; };   // slow: every 5 min instead of every poll
 struct MbSnap { uint32_t ok, fail, errMs; String err, tx, rx; };  // Modbus counters, kept around reads of other slaves
 
 // Storage guard: one entry per history folder on the main file system. keep = days (0 = no retention), kind = file name
 // YYYYMMDD (0), YYYYMM (1), YYYY (2); prio = order of deletion on low space (0 first), -1 = never deleted by the guard.
 struct HistDir { const char *dir, *what; uint16_t keep; uint8_t kind; int8_t prio; };
+// One history file system: the main LittleFS ("spiffs" partition) or the heat pump one ("wpm" partition, #10).
+// Free space is cached for a minute (usedBytes() walks the file system); guard* = last thing the storage guard deleted.
+struct HistFs {
+  fs::LittleFSFS *fs; const char *name, *base; const HistDir *dirs; uint8_t nDirs; int8_t prioMax;
+  bool ok; size_t freeB; uint32_t freeMs, stopLogMs, guardMs; String guardTxt; bool full;
+};
 
 typedef std::function<void(const Sample &)> SampleCb;
 typedef std::function<void(const uint8_t *)> RecCb;
@@ -411,10 +436,15 @@ const HistDir HIST_DIRS[] = {
 };
 const int HIST_PRIO_MAX = 5;
 const uint32_t STO_LOW = 80 * 1024, STO_STOP = 16 * 1024;   // guard deletes below STO_LOW free; nothing is written below STO_STOP
-uint32_t stoGuardMs = 0, stoStopLogMs = 0, fsFreeMs = 0, stoHour = 0;
-size_t fsFreeB = 0;
-String stoGuardTxt;                                // last thing the guard deleted
-bool stoFull = false;                              // still below STO_LOW after deleting all it may
+uint32_t stoHour = 0;
+// Heat pump history on its own partition: minutes go first on low space, then the change log, then hours; days never
+const HistDir WPM_DIRS[] = {
+  {"/m", "Heat pump minutes", 8, 0, 0}, {"/e", "Heat pump changes", 92, 1, 1}, {"/h", "Heat pump hours", 366, 1, 2},
+  {"/d", "Heat pump days", 1827, 2, -1},
+};
+fs::LittleFSFS wpmLfs;
+HistFs FM = {&LittleFS, "main", "/littlefs", HIST_DIRS, sizeof HIST_DIRS / sizeof *HIST_DIRS, HIST_PRIO_MAX, false, 0, 0, 0, 0, "", false};
+HistFs FW = {&wpmLfs, "wpm", "/wpmfs", WPM_DIRS, sizeof WPM_DIRS / sizeof *WPM_DIRS, 2, false, 0, 0, 0, 0, "", false};
 
 BsCfg bs;
 BsSen bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}, bsOut = {NAN, NAN, 0, 0, 0, 0, "not read yet"};
@@ -436,6 +466,14 @@ uint8_t wpmC[WPM_NC]; bool wpmCOk[WPM_NC], wpmCAbs[WPM_NC];
 bool wpmLink = false; uint8_t wpmFails = 0; uint16_t wpmTimeoutLog = 0;   // bit per range: block timeout logged
 uint32_t wpmPollMs = 0, wpmSlowMs = 0, wpmOkMs = 0, wpmOkCnt = 0, wpmErrCnt = 0, wpmErrMs = 0;
 String wpmErr = "not read yet";
+WpmAcc wpmAcc = {};
+WpmMin wpmBuf[5]; int wpmBufN = 0;
+uint32_t wpmSampleMs = 0, wpmLastHour = 0, wpmLastDay = 0, wpmEvDay = 0, wpmTdMs = 0;
+int wpmEvN = 0, wpmCompPrev = -1, wpmEvSt = -1, wpmEvFlt = -1, wpmEvLock = -1;
+bool wpmHistInit = false;
+WpmDay wpmTd = {}; bool wpmTdOk = false;              // today, cached for a minute
+int32_t wpmHrsD[4], wpmHrsM[4];                      // run hours today / this month (-1 = not known), same cache
+const uint8_t WPM_HREG[4] = {64, 66, 68, 69};
 // Probe first (status + fault): if it does not answer, the rest of the cycle is skipped
 const WpmRange WPM_RANGES[] = {
   {0, 13, 14, 0}, {0, 27, 43, 0}, {0, 94, 94, 0}, {1, 56, 99, 0}, {1, 125, 126, 0},
@@ -602,7 +640,7 @@ void loadConfig() {
   if (prefs.getBytesLength("bsn") == sizeof bsn) prefs.getBytes("bsn", &bsn, sizeof bsn);
   if (bsn.magic != BSN_MAGIC) bsn = {BSN_MAGIC, 1, 75, 6, 1, 5, 1, 1};
   if (prefs.getBytesLength("wpm") == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
-  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10};
+  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10, 0.0f, 3.0f};
 }
 
 void bsDefaults() {
@@ -2424,9 +2462,9 @@ Sample fromDay(const DayRec &r) {
 
 // Reads fixed-size records (first field uint32 t, sorted by t, at most 64 bytes) with t0 <= t < t1.
 // Only whole records count (size / sz), so a partial record at the end of a damaged file is ignored.
-void readRecs(const char *path, size_t sz, uint32_t t0, uint32_t t1, const RecCb &cb) {
-  if (sz > 64 || !LittleFS.exists(path)) return;
-  File f = LittleFS.open(path, "r");
+void readRecs(HistFs &h, const char *path, size_t sz, uint32_t t0, uint32_t t1, const RecCb &cb) {
+  if (sz > 64 || !h.ok || !h.fs->exists(path)) return;
+  File f = h.fs->open(path, "r");
   if (!f) return;
   size_t cnt = f.size() / sz, lo = 0, hi = cnt;
   uint8_t one[64];
@@ -2458,7 +2496,7 @@ void eachMin(uint32_t t0, uint32_t t1, const SampleCb &cb) {
     char p[24];
     for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
       pathMin(p, d);
-      readRecs(p, sizeof(MinRec), t0, t1, [&](const uint8_t *b) { MinRec r; memcpy(&r, b, sizeof r); if (r.flags & 1) cb(fromMin(r)); });
+      readRecs(FM, p, sizeof(MinRec), t0, t1, [&](const uint8_t *b) { MinRec r; memcpy(&r, b, sizeof r); if (r.flags & 1) cb(fromMin(r)); });
     }
   }
   // flags bit 0 = unit on; minutes with the unit off (only in records from before they stopped being written) are skipped
@@ -2471,7 +2509,7 @@ void eachHourFiles(uint32_t t0, uint32_t t1, const SampleCb &cb) {
   char p[24];
   for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
     pathHour(p, m);
-    readRecs(p, sizeof(HourRec), t0, t1, [&](const uint8_t *b) { HourRec r; memcpy(&r, b, sizeof r); cb(fromHour(r)); });
+    readRecs(FM, p, sizeof(HourRec), t0, t1, [&](const uint8_t *b) { HourRec r; memcpy(&r, b, sizeof r); cb(fromHour(r)); });
   }
 }
 
@@ -2495,7 +2533,7 @@ void eachDay(uint32_t t0, uint32_t t1, const SampleCb &cb) {
     char p[24];
     for (uint32_t y = yearStartOf(t0); y < t1; y = nextYear(y)) {
       pathDay(p, y);
-      readRecs(p, sizeof(DayRec), t0, t1, [&](const uint8_t *b) { DayRec r; memcpy(&r, b, sizeof r); cb(fromDay(r)); });
+      readRecs(FM, p, sizeof(DayRec), t0, t1, [&](const uint8_t *b) { DayRec r; memcpy(&r, b, sizeof r); cb(fromDay(r)); });
     }
   }
   uint32_t today = dayStartOf(nowT());
@@ -2511,43 +2549,45 @@ void eachDay(uint32_t t0, uint32_t t1, const SampleCb &cb) {
 void flushMin() {
   if (fsOk) {
     char p[24];
-    for (int i = 0; i < minBufN; i++) { pathMin(p, minBuf[i].t); appendRec(p, &minBuf[i], sizeof(MinRec)); }
+    for (int i = 0; i < minBufN; i++) { pathMin(p, minBuf[i].t); appendRec(FM, p, &minBuf[i], sizeof(MinRec)); }
   }
   minBufN = 0;
 }
 
-// Free bytes on the main file system; usedBytes() walks the file system, so it is cached for a minute
-size_t fsFree() {
-  if (!fsFreeMs || millis() - fsFreeMs > 60000) {
-    size_t tot = LittleFS.totalBytes(), used = LittleFS.usedBytes();
-    fsFreeB = tot > used ? tot - used : 0; fsFreeMs = millis();
+// Free bytes on a file system; usedBytes() walks the file system, so it is cached for a minute
+size_t fsFree(HistFs &h) {
+  if (!h.freeMs || millis() - h.freeMs > 60000) {
+    size_t tot = h.fs->totalBytes(), used = h.fs->usedBytes();
+    h.freeB = tot > used ? tot - used : 0; h.freeMs = millis();
   }
-  return fsFreeB;
+  return h.freeB;
 }
 
 // Appends one record. Below STO_STOP free nothing is written (logged once an hour): a partial record would
 // misalign every later record in the file. A short write is cut back to whole records.
-bool appendRec(const char *path, const void *r, size_t sz) {
-  if (fsFree() < STO_STOP) {
-    if (!stoStopLogMs || millis() - stoStopLogMs >= 3600000UL) {
-      stoStopLogMs = millis();
-      addLog("Storage: only %u KB free, history is not written", (unsigned)(fsFree() / 1024));
+bool appendRec(HistFs &h, const char *path, const void *r, size_t sz) {
+  if (!h.ok) return false;
+  if (fsFree(h) < STO_STOP) {
+    if (!h.stopLogMs || millis() - h.stopLogMs >= 3600000UL) {
+      h.stopLogMs = millis();
+      addLog("Storage: only %u KB free on %s flash, history is not written", (unsigned)(fsFree(h) / 1024), h.name);
     }
     return false;
   }
-  File f = LittleFS.open(path, "a");
-  if (!f) { addLog("Cannot write %s", path); return false; }
+  File f = h.fs->open(path, "a");
+  if (!f) { addLog("Cannot write %s (%s flash)", path, h.name); return false; }
   size_t before = f.size(), w = f.write((const uint8_t *)r, sz);
   f.close();
-  fsFreeB -= min(fsFreeB, sz);
+  h.freeB -= min(h.freeB, sz);
   if (w == sz) return true;
   addLog("Storage: short write to %s (%u of %u bytes)", path, (unsigned)w, (unsigned)sz);
-  if (w && truncate((String("/littlefs") + path).c_str(), before - before % sz) != 0) addLog("Storage: cannot cut back %s", path);
+  if (w && truncate((String(h.base) + path).c_str(), before - before % sz) != 0) addLog("Storage: cannot cut back %s", path);
   return false;
 }
 
-uint32_t lastRecT(const char *dir, size_t sz) {
-  File root = LittleFS.open(dir);
+uint32_t lastRecT(HistFs &h, const char *dir, size_t sz) {
+  if (!h.ok) return 0;
+  File root = h.fs->open(dir);
   if (!root || !root.isDirectory()) return 0;
   String best;
   for (File f = root.openNextFile(); f; f = root.openNextFile()) {
@@ -2556,7 +2596,7 @@ uint32_t lastRecT(const char *dir, size_t sz) {
   }
   if (!best.length()) return 0;
   String p = String(dir) + "/" + best;
-  File f = LittleFS.open(p, "r");
+  File f = h.fs->open(p, "r");
   if (!f || f.size() < sz) return 0;
   f.seek((f.size() / sz - 1) * sz);
   uint32_t t = 0; f.read((uint8_t *)&t, 4); f.close();
@@ -2565,8 +2605,8 @@ uint32_t lastRecT(const char *dir, size_t sz) {
 
 // Removes files whose name (as a number) is below keepFrom; keepFrom < 0 = low-space mode: removes only the oldest
 // file, and never the newest (the one being written). Returns the number removed; last = path of the last one.
-int deleteOlder(const char *dir, long keepFrom, String &last) {
-  File root = LittleFS.open(dir);
+int deleteOlder(HistFs &h, const char *dir, long keepFrom, String &last) {
+  File root = h.fs->open(dir);
   if (!root || !root.isDirectory()) return 0;
   std::vector<String> names;
   for (File f = root.openNextFile(); f; f = root.openNextFile()) names.push_back(f.name());
@@ -2577,7 +2617,7 @@ int deleteOlder(const char *dir, long keepFrom, String &last) {
     if (keepFrom < 0 && i + 1 == names.size()) break;
     if (keepFrom >= 0 && names[i].toInt() >= keepFrom) continue;
     last = String(dir) + "/" + names[i];
-    LittleFS.remove(last);
+    h.fs->remove(last);
     addLog("History: removed %s", last.c_str());
     n++;
     if (keepFrom < 0) break;
@@ -2585,14 +2625,15 @@ int deleteOlder(const char *dir, long keepFrom, String &last) {
   return n;
 }
 
-void rmFiles(const char *dir) {
-  File root = LittleFS.open(dir);
+void rmFiles(HistFs &h, const char *dir) {
+  if (!h.ok) return;
+  File root = h.fs->open(dir);
   std::vector<String> names;
   if (root && root.isDirectory())
     for (File f = root.openNextFile(); f; f = root.openNextFile()) names.push_back(f.name());
   root.close();
-  for (auto &nm : names) LittleFS.remove(String(dir) + "/" + nm);
-  fsFreeMs = 0;
+  for (auto &nm : names) h.fs->remove(String(dir) + "/" + nm);
+  h.freeMs = 0;
 }
 
 long histKey(uint32_t t, uint8_t kind) {   // file name number of the file that holds time t
@@ -2604,39 +2645,44 @@ long histKey(uint32_t t, uint8_t kind) {   // file name number of the file that 
 // Storage guard, every hour and at boot. Retention first (needs the time), then while less than STO_LOW is free
 // the oldest file of the history with the lowest prio goes (never the file being written). If that is not enough:
 // log and the Telegram health alert. Day records and IR commands are never deleted here.
-void stoGuard() {
-  if (!fsOk) return;
+void stoGuardFs(HistFs &fs) {
+  if (!fs.ok) return;
   String act;
   if (timeValid()) {
     uint32_t now = nowT();
-    for (const HistDir &h : HIST_DIRS) {
+    for (int k = 0; k < fs.nDirs; k++) {
+      const HistDir &h = fs.dirs[k];
       if (!h.keep) continue;
       String last;
-      int n = deleteOlder(h.dir, histKey(now - h.keep * 86400UL, h.kind), last);
+      int n = deleteOlder(fs, h.dir, histKey(now - h.keep * 86400UL, h.kind), last);
       if (n) act += String(act.length() ? ", " : "retention: deleted ") + (n == 1 ? last : String(n) + " files in " + h.dir);
     }
   }
-  fsFreeMs = 0;
+  fs.freeMs = 0;
   String low;
-  for (int i = 0; i < 60 && fsFree() < STO_LOW; i++) {
+  for (int i = 0; i < 60 && fsFree(fs) < STO_LOW; i++) {
     bool did = false;
-    for (int p = 0; p <= HIST_PRIO_MAX && !did; p++)
-      for (const HistDir &h : HIST_DIRS) {
+    for (int p = 0; p <= fs.prioMax && !did; p++)
+      for (int k = 0; k < fs.nDirs; k++) {
         String last;
-        if (h.prio == p && deleteOlder(h.dir, -1, last)) { did = true; low = last; break; }
+        if (fs.dirs[k].prio == p && deleteOlder(fs, fs.dirs[k].dir, -1, last)) { did = true; low = last; break; }
       }
-    fsFreeMs = 0;
+    fs.freeMs = 0;
     if (!did) break;
     if (!i) act += String(act.length() ? "; " : "") + "low space: deleted " + low;
     else if (i == 1) act += " and more";
   }
-  if (act.length()) { stoGuardMs = millis(); stoGuardTxt = act; }
-  bool full = fsFree() < STO_LOW;
-  String kb = String((unsigned)(fsFree() / 1024)) + " KB";
-  if (full && !stoFull) addLog("Storage: main flash has only %s free and no history is left to delete", kb.c_str());
-  if (full && tn.evHealth && !tnOpen[TN_STO]) tnAlert(TN_STO, "⚠️ Storage: main flash has only " + kb + " free, no history left to delete");
-  if (!full) tnClear(TN_STO, "✅ Storage: main flash has " + kb + " free again");
-  stoFull = full;
+  if (act.length()) { fs.guardMs = millis(); fs.guardTxt = act; }
+  bool full = fsFree(fs) < STO_LOW;
+  String kb = String((unsigned)(fsFree(fs) / 1024)) + " KB";
+  if (full && !fs.full) addLog("Storage: %s flash has only %s free and no history is left to delete", fs.name, kb.c_str());
+  if (full && tn.evHealth && !tnOpen[TN_STO]) tnAlert(TN_STO, "⚠️ Storage: " + String(fs.name) + " flash has only " + kb + " free, no history left to delete");
+  fs.full = full;
+}
+void stoGuard() {
+  stoGuardFs(FM);
+  stoGuardFs(FW);
+  if (!FM.full && !FW.full && (FM.ok || FW.ok)) tnClear(TN_STO, "✅ Storage: enough free space again");
 }
 
 void rollup() {
@@ -2644,8 +2690,8 @@ void rollup() {
   uint32_t now = nowT(), curH = now - now % 3600, today = dayStartOf(now);
   if (!histInit) {
     histInit = true;
-    lastHourDone = lastRecT("/h", sizeof(HourRec));
-    lastDayDone = lastRecT("/d", sizeof(DayRec));
+    lastHourDone = lastRecT(FM, "/h", sizeof(HourRec));
+    lastDayDone = lastRecT(FM, "/d", sizeof(DayRec));
   }
   char p[24];
   uint32_t h = lastHourDone ? lastHourDone + 3600 : curH - 8 * 86400UL;
@@ -2659,7 +2705,7 @@ void rollup() {
                    (uint16_t)min(65535L, lround(s.kept)), (uint16_t)min(65535L, lround(s.lost)),
                    (uint16_t)min(65535L, lround(s.fan * 10)), (uint16_t)lround(s.w)};
       pathHour(p, h);
-      appendRec(p, &r, sizeof r);
+      appendRec(FM, p, &r, sizeof r);
     }
     lastHourDone = h;
   }
@@ -2673,7 +2719,7 @@ void rollup() {
       DayRec r = {d, toI16(s.room), toI16(s.out), toI16(s.exh), toI16(s.sup),
                   (uint32_t)lround(s.kept), (uint32_t)lround(s.lost), (uint32_t)lround(s.fan * 10), (uint16_t)lround(s.w)};
       pathDay(p, d);
-      appendRec(p, &r, sizeof r);
+      appendRec(FM, p, &r, sizeof r);
     }
     lastDayDone = d;
   }
@@ -2700,7 +2746,7 @@ void finishMinute() {
 void clearHistory() {
   minBufN = 0;
   memset(&macc, 0, sizeof macc);
-  rmFiles("/m"); rmFiles("/h"); rmFiles("/d");
+  rmFiles(FM, "/m"); rmFiles(FM, "/h"); rmFiles(FM, "/d");
   lastHourDone = lastDayDone = 0;
   histInit = true;
   addLog("History cleared by user");
@@ -2749,6 +2795,7 @@ void minuteTick() {
   lastKey = key;
   if (macc.n && macc.t < key) finishMinute();
   rollup();
+  wpmRollup();
   timerTick();
   if (key / 3600 != stoHour) { stoHour = key / 3600; stoGuard(); }   // every hour, and at the first minute with the time
 }
@@ -2766,7 +2813,7 @@ bool dbgAnUsed(int a) { return dbg.ch[8 + a].used; }
 void dbgFlush() {
   if (fsOk) {
     char p[24];
-    for (int i = 0; i < dbgBufN; i++) { pathDbgMin(p, dbgBuf[i].t); appendRec(p, &dbgBuf[i], sizeof(DbgMin)); }
+    for (int i = 0; i < dbgBufN; i++) { pathDbgMin(p, dbgBuf[i].t); appendRec(FM, p, &dbgBuf[i], sizeof(DbgMin)); }
   }
   dbgBufN = 0;
 }
@@ -2800,7 +2847,7 @@ void eachDbgMin(uint32_t t0, uint32_t t1, const DbgMinCb &cb) {
     char p[24];
     for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
       pathDbgMin(p, d);
-      readRecs(p, sizeof(DbgMin), t0, t1, [&](const uint8_t *b) { DbgMin r; memcpy(&r, b, sizeof r); cb(r); });
+      readRecs(FM, p, sizeof(DbgMin), t0, t1, [&](const uint8_t *b) { DbgMin r; memcpy(&r, b, sizeof r); cb(r); });
     }
   }
   for (int i = 0; i < dbgBufN; i++) if (dbgBuf[i].t >= t0 && dbgBuf[i].t < t1) cb(dbgBuf[i]);
@@ -2829,7 +2876,7 @@ void eachDbgHour(uint32_t t0, uint32_t t1, const DbgHourCb &cb) {
     char p[24];
     for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
       pathDbgHour(p, m);
-      readRecs(p, sizeof(DbgHour), t0, t1, [&](const uint8_t *b) { DbgHour r; memcpy(&r, b, sizeof r); cb(r); });
+      readRecs(FM, p, sizeof(DbgHour), t0, t1, [&](const uint8_t *b) { DbgHour r; memcpy(&r, b, sizeof r); cb(r); });
     }
   }
   uint32_t now = nowT(), curH = now - now % 3600;
@@ -2845,13 +2892,13 @@ void eachDbgHour(uint32_t t0, uint32_t t1, const DbgHourCb &cb) {
 void dbgRollup() {
   if (!fsOk || !timeValid()) return;
   uint32_t now = nowT(), curH = now - now % 3600;
-  if (!dbgHistInit) { dbgHistInit = true; dbgLastHour = lastRecT("/dbh", sizeof(DbgHour)); }
+  if (!dbgHistInit) { dbgHistInit = true; dbgLastHour = lastRecT(FM, "/dbh", sizeof(DbgHour)); }
   uint32_t h = dbgLastHour ? dbgLastHour + 3600 : curH - 8 * 86400UL;
   if (h + 8 * 86400UL < curH) h = curH - 8 * 86400UL;
   char p[24];
   for (int g = 0; h < curH && g < 200; h += 3600, g++) {
     DbgHour r;
-    if (dbgHourOf(h, r)) { pathDbgHour(p, h); appendRec(p, &r, sizeof r); }
+    if (dbgHourOf(h, r)) { pathDbgHour(p, h); appendRec(FM, p, &r, sizeof r); }
     dbgLastHour = h;
   }
 }
@@ -2867,7 +2914,7 @@ void dbgEdge(int i, uint8_t st) {
   pathDbgEv(p, now);
   if (d != dbgEvDay) {             // new day or after boot: count what today already has
     dbgEvDay = d; dbgEvN = 0;
-    readRecs(p, sizeof(DbgEv), d, nextDay(d), [&](const uint8_t *) { dbgEvN++; });
+    readRecs(FM, p, sizeof(DbgEv), d, nextDay(d), [&](const uint8_t *) { dbgEvN++; });
   }
   if (dbgEvN >= DBG_EV_DAY) {
     if (dbgEvN++ == DBG_EV_DAY) addLog("Debug: %d input changes today, the change log stops until midnight", DBG_EV_DAY);
@@ -2875,7 +2922,7 @@ void dbgEdge(int i, uint8_t st) {
   }
   dbgEvN++;
   DbgEv e = {now, (uint8_t)(i + 1), st};
-  appendRec(p, &e, sizeof e);
+  appendRec(FM, p, &e, sizeof e);
 }
 
 String dbgInputsTxt() {
@@ -3027,7 +3074,7 @@ void dbgTick() {
 void dbgClear() {
   dbgBufN = 0;
   memset(&dbgAcc, 0, sizeof dbgAcc);
-  rmFiles("/dbm"); rmFiles("/dbh"); rmFiles("/dbe");
+  rmFiles(FM, "/dbm"); rmFiles(FM, "/dbh"); rmFiles(FM, "/dbe");
   dbgLastHour = 0; dbgHistInit = true; dbgEvDay = 0;
   addLog("Debug history cleared by user");
 }
@@ -3190,7 +3237,7 @@ void pathBsDay(char *b, uint32_t t) { struct tm tm; localTm(t, tm); sprintf(b, "
 void bsFlush() {
   if (fsOk) {
     char p[24];
-    for (int i = 0; i < bsBufN; i++) { pathBsMin(p, bsBuf[i].t); appendRec(p, &bsBuf[i], sizeof(BsRec)); }
+    for (int i = 0; i < bsBufN; i++) { pathBsMin(p, bsBuf[i].t); appendRec(FM, p, &bsBuf[i], sizeof(BsRec)); }
   }
   bsBufN = 0;
 }
@@ -3231,7 +3278,7 @@ void eachBsRec(uint32_t t0, uint32_t t1, const BsRecCb &cb) {
     char p[24];
     for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
       pathBsMin(p, d);
-      readRecs(p, sizeof(BsRec), t0, t1, [&](const uint8_t *b) { BsRec r; memcpy(&r, b, sizeof r); cb(r); });
+      readRecs(FM, p, sizeof(BsRec), t0, t1, [&](const uint8_t *b) { BsRec r; memcpy(&r, b, sizeof r); cb(r); });
     }
   }
   for (int i = 0; i < bsBufN; i++) if (bsBuf[i].t >= t0 && bsBuf[i].t < t1) cb(bsBuf[i]);
@@ -3260,7 +3307,7 @@ void eachBsDay(uint32_t t0, uint32_t t1, const std::function<void(const BsDay &)
     char p[24];
     for (uint32_t y = yearStartOf(t0); y < t1; y = nextYear(y)) {
       pathBsDay(p, y);
-      readRecs(p, sizeof(BsDay), t0, t1, [&](const uint8_t *b) { BsDay r; memcpy(&r, b, sizeof r); cb(r); });
+      readRecs(FM, p, sizeof(BsDay), t0, t1, [&](const uint8_t *b) { BsDay r; memcpy(&r, b, sizeof r); cb(r); });
     }
   }
   uint32_t today = dayStartOf(nowT());
@@ -3276,13 +3323,13 @@ void eachBsDay(uint32_t t0, uint32_t t1, const std::function<void(const BsDay &)
 void bsRollup() {
   if (!fsOk || !timeValid()) return;
   uint32_t today = dayStartOf(nowT());
-  if (!bsHistInit) { bsHistInit = true; bsLastDay = lastRecT("/bsd", sizeof(BsDay)); }
+  if (!bsHistInit) { bsHistInit = true; bsLastDay = lastRecT(FM, "/bsd", sizeof(BsDay)); }
   uint32_t d = bsLastDay ? nextDay(bsLastDay) : dayStartOf(today - 31 * 86400UL);
   if (d + 32 * 86400UL < today) d = dayStartOf(today - 31 * 86400UL);
   char p[24];
   for (int g = 0; d < today && g < 40; d = nextDay(d), g++) {
     BsDay r;
-    if (bsDayOf(d, r)) { pathBsDay(p, d); appendRec(p, &r, sizeof r); }
+    if (bsDayOf(d, r)) { pathBsDay(p, d); appendRec(FM, p, &r, sizeof r); }
     bsLastDay = d;
   }
 }
@@ -3290,7 +3337,7 @@ void bsRollup() {
 void bsClear() {
   bsBufN = 0;
   memset(&bsAcc, 0, sizeof bsAcc);
-  rmFiles("/bsm"); rmFiles("/bsd");
+  rmFiles(FM, "/bsm"); rmFiles(FM, "/bsd");
   bsLastDay = 0; bsHistInit = true;
   addLog("Basement history cleared by user");
 }
@@ -3490,6 +3537,7 @@ void wpmPoll() {
     }
   }
   mbRestore(sn);
+  wpmSample(ok);
 }
 
 void wpmTick() {
@@ -3505,9 +3553,12 @@ String wpmApply(WpmCfg w, const char *src) {
   w.ofs = w.ofs < 0 ? -1 : 0;
   w.ts = w.ts ? 1 : 0;
   w.blk = constrain(w.blk, 1, 20); w.poll = constrain(w.poll, 5, 120);
+  w.flow = isnan(w.flow) ? 0 : constrain(roundf(w.flow * 10) / 10, 0.0f, 10.0f);
+  w.kw = isnan(w.kw) ? 3 : constrain(roundf(w.kw * 10) / 10, 0.1f, 20.0f);
   if (w.addr < 1 || w.addr > 247) return "address must be 1..247";
   if (w.addr == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
   if (bs.on && (w.addr == bs.aIn || w.addr == bs.aOut)) return "address " + String(w.addr) + " is a basement sensor";
+  if (w.flow != wpm.flow || w.kw != wpm.kw) wpmTdMs = 0;
   bool reset = w.on != wpm.on || w.addr != wpm.addr || w.fc != wpm.fc || w.ofs != wpm.ofs || w.blk != wpm.blk;
   wpm = w;
   saveWpm();
@@ -3518,6 +3569,227 @@ String wpmApply(WpmCfg w, const char *src) {
   addLog("%s: heat pump manager saved (%s, addr %u, FC%u, offset %d, block %u)", src, wpm.on ? "enabled" : "disabled",
          wpm.addr, wpm.fc, wpm.ofs, wpm.blk);
   return "";
+}
+
+// ---- heat pump history (wpm partition)
+void pathWpm(char *b, char dir, uint32_t t) {   // dir m (YYYYMMDD), h / e (YYYYMM), d (YYYY)
+  struct tm tm; localTm(t, tm);
+  if (dir == 'm') sprintf(b, "/m/%04d%02d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  else if (dir == 'd') sprintf(b, "/d/%04d.bin", tm.tm_year + 1900);
+  else sprintf(b, "/%c/%04d%02d.bin", dir, tm.tm_year + 1900, tm.tm_mon + 1);
+}
+bool wpmCompOn() { return wpmCoil(80) == 1 || wpmCoil(81) == 1; }
+bool wpmIsDhw(int st) { return st == 4 || st == 7; }
+bool wpmIsHeat(int st) { return st == 1 || st == 2 || st == 5; }
+
+void wpmFlush() {
+  char p[24];
+  for (int i = 0; i < wpmBufN; i++) { pathWpm(p, 'm', wpmBuf[i].t); appendRec(FW, p, &wpmBuf[i], sizeof(WpmMin)); }
+  wpmBufN = 0;
+}
+
+void wpmFinishMin() {
+  WpmAcc &a = wpmAcc;
+  if (!a.t) return;
+  WpmMin r;
+  r.t = a.t;
+  for (int k = 0; k < WPM_NT; k++) r.tp[k] = a.tn[k] ? toI16(a.ts[k] / a.tn[k]) : NOVAL;
+  auto sec = [](float v) { return (uint8_t)constrain(lroundf(v), 0L, 60L); };
+  r.st = a.st; r.comp = sec(a.comp); r.starts = a.starts; r.heat = sec(a.heat); r.dhw = sec(a.dhw); r.lock = sec(a.lock);
+  r.wh = (uint16_t)min(65535L, (long)llround(a.wh * 10));
+  memset(&a, 0, sizeof a);
+  if (wpmBufN >= 5) wpmFlush();
+  wpmBuf[wpmBufN++] = r;
+  if (wpmBufN >= 5) wpmFlush();
+  wpmTdMs = 0;   // today's numbers changed
+}
+
+// State change log: one record whenever status, fault or lock reason changes (255 = link lost)
+void wpmEvent(int st, int flt, int lock) {
+  if (st == wpmEvSt && flt == wpmEvFlt && lock == wpmEvLock) return;
+  wpmEvSt = st; wpmEvFlt = flt; wpmEvLock = lock;
+  if (!FW.ok || !timeValid()) return;
+  uint32_t now = nowT(), d = dayStartOf(now);
+  if (d != wpmEvDay) { wpmEvDay = d; wpmEvN = 0; }
+  if (++wpmEvN > 200) { if (wpmEvN == 201) addLog("WPM: more than 200 state changes today, the rest is not logged"); return; }
+  WpmEv e = {now, (uint8_t)st, (uint8_t)max(0, flt), (uint8_t)max(0, lock), 0};
+  char p[24]; pathWpm(p, 'e', now);
+  appendRec(FW, p, &e, sizeof e);
+}
+
+// After every poll: what held since the previous one goes into the minute being built
+void wpmSample(bool ok) {
+  uint32_t ms = millis();
+  float dt = wpmSampleMs ? (ms - wpmSampleMs) / 1000.0f : 0;
+  wpmSampleMs = ms;
+  if (!ok) {
+    wpmCompPrev = -1; wpmSampleMs = 0;
+    if (!wpmLink && wpmEvSt != 255 && wpmEvSt != -1) wpmEvent(255, 0, 0);
+    return;
+  }
+  dt = min(dt, wpm.poll * 3.0f);
+  int st = wpmReg(14), flt = wpmReg(13), lk = wpmReg(94);
+  bool comp = wpmCompOn(), start = false;
+  if (wpmCoil(80) >= 0) { start = comp && wpmCompPrev == 0; wpmCompPrev = comp ? 1 : 0; }
+  if (st >= 0) wpmEvent(st, max(0, flt), st == 10 ? max(0, lk) : 0);
+  if (!timeValid() || !FW.ok) return;
+  uint32_t now = nowT(), key = now - now % 60;
+  WpmAcc &a = wpmAcc;
+  if (a.t && a.t != key) wpmFinishMin();
+  a.t = key;
+  for (int k = 0; k < WPM_NT; k++) { float v = wpmTemp(WPM_TREG[k]); if (!isnan(v)) { a.ts[k] += v; a.tn[k]++; } }
+  if (st >= 0) a.st = st;
+  if (start && a.starts < 255) a.starts++;
+  if (comp) {
+    a.comp += dt;
+    if (wpmIsDhw(st)) a.dhw += dt; else if (wpmIsHeat(st)) a.heat += dt;
+    float fl = wpmTemp(31), rt = wpmTemp(29);
+    if (wpm.flow > 0 && !isnan(fl) && !isnan(rt)) a.wh += 1.163f * wpm.flow * max(0.0f, fl - rt) * dt / 3.6f;   // kW * s -> Wh
+  }
+  if (st == 10 || flt > 0) a.lock += dt;
+}
+
+void eachWpmMin(uint32_t t0, uint32_t t1, const WpmMinCb &cb) {
+  char p[24];
+  for (uint32_t d = dayStartOf(t0); d < t1; d = nextDay(d)) {
+    pathWpm(p, 'm', d);
+    readRecs(FW, p, sizeof(WpmMin), t0, t1, [&](const uint8_t *b) { WpmMin r; memcpy(&r, b, sizeof r); cb(r); });
+  }
+  for (int i = 0; i < wpmBufN; i++) if (wpmBuf[i].t >= t0 && wpmBuf[i].t < t1) cb(wpmBuf[i]);
+}
+
+// Hour h from its minute records; false when there are none
+bool wpmHourOf(uint32_t h, WpmHour &r) {
+  double ts[WPM_NT] = {0}; uint32_t tn[WPM_NT] = {0}, comp = 0, heat = 0, dhw = 0, lock = 0, wh = 0, n = 0, starts = 0;
+  eachWpmMin(h, h + 3600, [&](const WpmMin &m) {
+    for (int k = 0; k < WPM_NT; k++) if (m.tp[k] != NOVAL) { ts[k] += m.tp[k]; tn[k]++; }
+    comp += m.comp; heat += m.heat; dhw += m.dhw; lock += m.lock; wh += m.wh; starts += m.starts; n++;
+  });
+  if (!n) return false;
+  r.t = h;
+  for (int k = 0; k < WPM_NT; k++) r.tp[k] = tn[k] ? (int16_t)lround(ts[k] / tn[k]) : NOVAL;
+  r.comp = comp; r.heat = heat; r.dhw = dhw; r.lock = lock; r.starts = min((uint32_t)255, starts); r.n = n; r.wh = min((uint32_t)65535, (wh + 5) / 10);
+  return true;
+}
+
+void eachWpmHourFiles(uint32_t t0, uint32_t t1, const WpmHourCb &cb) {
+  char p[24];
+  for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
+    pathWpm(p, 'h', m);
+    readRecs(FW, p, sizeof(WpmHour), t0, t1, [&](const uint8_t *b) { WpmHour r; memcpy(&r, b, sizeof r); cb(r); });
+  }
+}
+// Hours from files, plus the ones not rolled up yet (from minutes)
+void eachWpmHour(uint32_t t0, uint32_t t1, const WpmHourCb &cb) {
+  eachWpmHourFiles(t0, t1, cb);
+  uint32_t now = nowT(), curH = now - now % 3600, h = wpmLastHour ? wpmLastHour + 3600 : curH;
+  if (h < curH - 2 * 3600) h = curH - 2 * 3600;
+  for (; h <= curH; h += 3600) {
+    if (h < t0 || h >= t1) continue;
+    WpmHour r;
+    if (wpmHourOf(h, r)) cb(r);
+  }
+}
+
+// Day d from its hours (files only for the rollup); false when there are none
+bool wpmDayOf(uint32_t d, WpmDay &r, bool filesOnly) {
+  double ts[WPM_NT] = {0}; uint32_t tn[WPM_NT] = {0};
+  memset(&r, 0, sizeof r);
+  r.t = d; r.oMin = r.oMax = NOVAL;
+  for (int k = 0; k < 4; k++) r.hrs[k] = 0xFFFF;
+  auto add = [&](const WpmHour &h) {
+    for (int k = 0; k < WPM_NT; k++) if (h.tp[k] != NOVAL) { ts[k] += (double)h.tp[k] * h.n; tn[k] += h.n; }
+    if (h.tp[0] != NOVAL) {
+      if (r.oMin == NOVAL || h.tp[0] < r.oMin) r.oMin = h.tp[0];
+      if (h.tp[0] > r.oMax) r.oMax = h.tp[0];   // NOVAL is the smallest int16
+    }
+    r.comp += h.comp; r.heat += h.heat; r.dhw += h.dhw; r.lock += (h.lock + 30) / 60; r.starts += h.starts;
+    if (h.starts > r.maxH) r.maxH = h.starts;
+    r.wh += h.wh; r.n += h.n;
+  };
+  if (filesOnly) eachWpmHourFiles(d, nextDay(d), add); else eachWpmHour(d, nextDay(d), add);
+  if (!r.n) return false;
+  for (int k = 0; k < WPM_NT; k++) r.tp[k] = tn[k] ? (int16_t)lround(ts[k] / tn[k]) : NOVAL;
+  r.el = (uint32_t)lroundf(wpm.kw * r.comp / 3.6f);
+  return true;
+}
+
+void eachWpmDay(uint32_t t0, uint32_t t1, const WpmDayCb &cb) {
+  char p[24];
+  for (uint32_t y = yearStartOf(t0); y < t1; y = nextYear(y)) {
+    pathWpm(p, 'd', y);
+    readRecs(FW, p, sizeof(WpmDay), t0, t1, [&](const uint8_t *b) { WpmDay r; memcpy(&r, b, sizeof r); cb(r); });
+  }
+  uint32_t today = dayStartOf(nowT()), d = wpmLastDay ? nextDay(wpmLastDay) : today;
+  if (d + 3 * 86400UL < today) d = dayStartOf(today - 2 * 86400UL);
+  for (; d <= today; d = nextDay(d)) {
+    if (d < t0 || d >= t1) continue;
+    WpmDay r;
+    if (wpmDayOf(d, r, false)) cb(r);
+  }
+}
+
+// Every minute: finished hours and days into their files. The day record keeps the run hour counters when it is
+// written within 30 min after midnight (the counters then belong to that day).
+void wpmRollup() {
+  if (!FW.ok || !timeValid()) return;
+  uint32_t now = nowT(), key = now - now % 60, curH = now - now % 3600, today = dayStartOf(now);
+  if (wpmAcc.t && wpmAcc.t < key) wpmFinishMin();   // a minute without polls (link lost)
+  if (!wpmHistInit) {
+    wpmHistInit = true;
+    wpmLastHour = lastRecT(FW, "/h", sizeof(WpmHour));
+    wpmLastDay = lastRecT(FW, "/d", sizeof(WpmDay));
+  }
+  char p[24];
+  uint32_t h = wpmLastHour ? wpmLastHour + 3600 : curH - 8 * 86400UL;
+  if (h + 8 * 86400UL < curH) h = curH - 8 * 86400UL;
+  if (h < curH) wpmFlush();
+  for (int guard = 0; h < curH && guard < 200; h += 3600, guard++) {
+    WpmHour r;
+    if (wpmHourOf(h, r)) { pathWpm(p, 'h', h); appendRec(FW, p, &r, sizeof r); }
+    wpmLastHour = h;
+  }
+  uint32_t d = wpmLastDay ? nextDay(wpmLastDay) : dayStartOf(now - 8 * 86400UL);
+  if (d + 40 * 86400UL < today) d = dayStartOf(now - 40 * 86400UL);
+  for (int guard = 0; d < today && guard < 45; d = nextDay(d), guard++) {
+    WpmDay r;
+    if (wpmDayOf(d, r, true)) {
+      if (nextDay(d) == today && now - today < 1800 && wpmLink)
+        for (int k = 0; k < 4; k++) if (wpmROk[WPM_HREG[k]]) r.hrs[k] = wpmR[WPM_HREG[k]];
+      pathWpm(p, 'd', d); appendRec(FW, p, &r, sizeof r);
+    }
+    wpmLastDay = d;
+  }
+}
+
+// Today's totals and the run hours of today / this month, for /api/wpm (cached for a minute)
+void wpmTodayCalc() {
+  if (wpmTdMs && millis() - wpmTdMs < 60000) return;
+  wpmTdMs = millis();
+  for (int k = 0; k < 4; k++) wpmHrsD[k] = wpmHrsM[k] = -1;
+  wpmTdOk = false;
+  if (!FW.ok || !timeValid()) return;
+  uint32_t today = dayStartOf(nowT()), month = monthStartOf(today);
+  wpmTdOk = wpmDayOf(today, wpmTd, false);
+  auto snap = [&](uint32_t d, int32_t *out) {   // counters at the end of day d
+    char p[24]; pathWpm(p, 'd', d);
+    readRecs(FW, p, sizeof(WpmDay), d, nextDay(d), [&](const uint8_t *b) {
+      WpmDay r; memcpy(&r, b, sizeof r);
+      for (int k = 0; k < 4; k++) {
+        int c = wpmReg(WPM_HREG[k]);
+        out[k] = r.hrs[k] != 0xFFFF && c >= r.hrs[k] ? c - r.hrs[k] : -1;
+      }
+    });
+  };
+  snap(prevDay(today), wpmHrsD);
+  snap(prevDay(month), wpmHrsM);
+}
+
+void wpmClear() {
+  wpmBufN = 0; memset(&wpmAcc, 0, sizeof wpmAcc);
+  for (const char *d : {"/m", "/h", "/d", "/e"}) rmFiles(FW, d);
+  wpmLastHour = wpmLastDay = 0; wpmHistInit = true; wpmTdMs = 0; wpmEvN = 0;
+  addLog("Heat pump history cleared by user");
 }
 
 // ============================================================ polling
@@ -4040,6 +4312,8 @@ void handleConfigSet() {
     w.on = num("on", w.on) ? 1 : 0; w.addr = constrain(num("addr", w.addr), 0, 255); w.fc = num("fc", w.fc);
     w.ofs = num("ofs", w.ofs); w.ts = num("ts", w.ts); w.blk = constrain(num("blk", w.blk), 1, 20);
     w.poll = constrain(num("poll", w.poll), 5, 120);
+    if (server.hasArg("flow")) w.flow = parseF(server.arg("flow"));
+    if (server.hasArg("kw")) w.kw = parseF(server.arg("kw"));
     String e = wpmApply(w, "Web");
     if (e.length()) { sendErr(e); return; }
     sendOk();
@@ -4479,9 +4753,9 @@ void handleCsv() {
   server.sendContent("");
 }
 
-void dirInfo(const char *dir, size_t &bytes, int &files, String &oldest) {
+void dirInfo(HistFs &h, const char *dir, size_t &bytes, int &files, String &oldest) {
   bytes = 0; files = 0; oldest = "";
-  File root = LittleFS.open(dir);
+  File root = h.fs->open(dir);
   if (!root || !root.isDirectory()) return;
   for (File f = root.openNextFile(); f; f = root.openNextFile()) {
     bytes += f.size(); files++;
@@ -4492,24 +4766,31 @@ void dirInfo(const char *dir, size_t &bytes, int &files, String &oldest) {
   if (dot > 0) oldest = oldest.substring(0, dot);
 }
 
-// Per file system: total, used, low (guard limit, bytes free), stop (nothing written below), dirs = [path, what, bytes,
-// files, days kept (0 = no limit)], guard = [s ago, text] of the last deletion or null. The WPM file system comes with #10.
+// Per file system (main, then wpm if mounted): total, used, low (guard limit, bytes free), stop (nothing written below),
+// dirs = [path, what, bytes, files, days kept (0 = no limit)], guard = [s ago, text] of the last deletion or null.
 void handleStorage() {
-  if (!fsOk) { sendErr("file system not available"); return; }
-  String j = "{\"ok\":true,\"fs\":[{\"name\":\"main\",\"total\":"; j += LittleFS.totalBytes(); j += ",\"used\":"; j += LittleFS.usedBytes();
-  j += ",\"low\":"; j += STO_LOW; j += ",\"stop\":"; j += STO_STOP; j += ",\"dirs\":[";
-  bool first = true;
-  for (const HistDir &h : HIST_DIRS) {
-    size_t b; int n; String o;
-    dirInfo(h.dir, b, n, o);
-    if (!first) j += ',';
-    first = false;
-    j += "[\""; j += h.dir; j += "\",\""; j += h.what; j += "\","; j += b; j += ','; j += n; j += ','; j += h.keep; j += ']';
+  if (!FM.ok && !FW.ok) { sendErr("file system not available"); return; }
+  String j = "{\"ok\":true,\"fs\":[";
+  bool firstFs = true;
+  for (HistFs *h : {&FM, &FW}) {
+    if (!h->ok) continue;
+    if (!firstFs) j += ',';
+    firstFs = false;
+    j += "{\"name\":\""; j += h->name; j += "\",\"total\":"; j += h->fs->totalBytes(); j += ",\"used\":"; j += h->fs->usedBytes();
+    j += ",\"low\":"; j += STO_LOW; j += ",\"stop\":"; j += STO_STOP; j += ",\"dirs\":[";
+    for (int k = 0; k < h->nDirs; k++) {
+      const HistDir &d = h->dirs[k];
+      size_t b; int n; String o;
+      dirInfo(*h, d.dir, b, n, o);
+      if (k) j += ',';
+      j += "[\""; j += d.dir; j += "\",\""; j += d.what; j += "\","; j += b; j += ','; j += n; j += ','; j += d.keep; j += ']';
+    }
+    j += "],\"guard\":";
+    if (h->guardMs) { j += '['; j += (millis() - h->guardMs) / 1000; j += ",\""; j += jsonEsc(h->guardTxt); j += "\"]"; }
+    else j += "null";
+    j += '}';
   }
-  j += "],\"guard\":";
-  if (stoGuardMs) { j += '['; j += (millis() - stoGuardMs) / 1000; j += ",\""; j += jsonEsc(stoGuardTxt); j += "\"]"; }
-  else j += "null";
-  j += "}]}";
+  j += "]}";
   sendJson(j);
 }
 
@@ -4572,7 +4853,7 @@ void handleDbgHist() {
   char p[24];
   for (uint32_t m = monthStartOf(t0); m < t1; m = nextMonth(m)) {
     pathDbgEv(p, m);
-    readRecs(p, sizeof(DbgEv), t0, t1, [&](const uint8_t *b) {
+    readRecs(FM, p, sizeof(DbgEv), t0, t1, [&](const uint8_t *b) {
       DbgEv e; memcpy(&e, b, sizeof e);
       if (e.in < 1 || e.in > 8 || !dbg.ch[e.in - 1].used) return;
       ring[rh] = e; rh = (rh + 1) % DBG_EV_MAX; if (rn < DBG_EV_MAX) rn++;
@@ -4769,7 +5050,8 @@ void handleWpmGet() {
   j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"errAgo\":"; j += ago(wpmErrMs);
   j += ",\"slowAgo\":"; j += ago(wpmSlowMs); j += '}';
   j += ",\"cfg\":{\"on\":"; j += wpm.on; j += ",\"addr\":"; j += wpm.addr; j += ",\"fc\":"; j += wpm.fc;
-  j += ",\"ofs\":"; j += wpm.ofs; j += ",\"ts\":"; j += wpm.ts; j += ",\"blk\":"; j += wpm.blk; j += ",\"poll\":"; j += wpm.poll; j += '}';
+  j += ",\"ofs\":"; j += wpm.ofs; j += ",\"ts\":"; j += wpm.ts; j += ",\"blk\":"; j += wpm.blk; j += ",\"poll\":"; j += wpm.poll;
+  j += ",\"flow\":"; jNum(j, wpm.flow, 1); j += ",\"kw\":"; jNum(j, wpm.kw, 1); j += '}';
   iv("st", wpmReg(14)); j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += '"';
   iv("lock", wpmReg(94)); iv("flt", wpmReg(13)); j += ",\"fltn\":\""; j += jsonEsc(wpmFltTxt()); j += '"';
   j += ",\"t\":{"; tv("out", 27); tv("ret", 29); tv("retSet", 28); tv("flow", 31); tv("dhw", 30); tv("dhwSet", 40); tv("src", 41);
@@ -4798,7 +5080,20 @@ void handleWpmGet() {
   j += "},\"set\":{"; iv("mode", wpmReg(134)); iv("party", wpmReg(135)); iv("vac", wpmReg(136)); iv("shift", wpmReg(129)); iv("fix", wpmReg(130));
   iv("end", wpmReg(142)); iv("room", wpmReg(21)); iv("hyst", wpmReg(22)); iv("dhwT", wpmReg(149));
   iv("dhwH", wpmReg(131)); iv("biv", wpmReg(19)); iv("cool", wpmReg(151));
-  j += "},\"r\":[";
+  wpmTodayCalc();
+  const char *HK[4] = {"comp1", "prim", "heat", "dhw"};
+  j += "},\"hoursD\":{"; for (int k = 0; k < 4; k++) iv(HK[k], wpmHrsD[k]);
+  j += "},\"hoursM\":{"; for (int k = 0; k < 4; k++) iv(HK[k], wpmHrsM[k]);
+  j += "},\"today\":";
+  if (!wpmTdOk) j += "null";
+  else {
+    const WpmDay &d = wpmTd;
+    j += "{\"comp\":"; j += d.comp; j += ",\"starts\":"; j += d.starts; j += ",\"maxH\":"; j += d.maxH;
+    j += ",\"heat\":"; j += d.heat; j += ",\"dhw\":"; j += d.dhw;
+    j += ",\"kwh\":"; if (wpm.flow > 0) jNum(j, d.wh / 1000.0f, 2); else j += "null";
+    j += ",\"el\":"; jNum(j, d.el / 1000.0f, 2); j += '}';
+  }
+  j += ",\"r\":[";
   bool f = true;
   for (int r = 0; r < WPM_NR; r++) if (wpmROk[r]) { if (!f) j += ','; f = false; j += '['; j += r; j += ','; j += wpmR[r]; j += ']'; }
   j += "],\"c\":[";
@@ -4812,6 +5107,117 @@ void handleWpmGet() {
   for (int c = 0; c < WPM_NC; c++) if (wpmCAbs[c]) { if (!f) j += ','; f = false; j += c; }
   j += "]}";
   sendJson(j);
+}
+
+// GET /api/wpm/hist?range=today|yday|week|month (sent chunked):
+//   pts [t, outdoor, flow, return, return setpoint, hot water, brine out (x10 averages), compressor s, starts, heating s,
+//        hot water s, lock / fault s, recorded s, ≈ heat Wh (null without a water flow)], only slots with data;
+//   days [t, compressor s, starts, max starts / h, outdoor avg, min, max (x10), heating s, hot water s, ≈ heat Wh, ≈ el Wh, recorded s];
+//   ev [start, end (null = still on), 0 lock / 1 fault, code, text], newest first, at most 50
+void handleWpmHist() {
+  if (!timeValid()) { sendErr("time not synced yet"); return; }
+  if (!FW.ok) { sendErr("heat pump flash partition not available"); return; }
+  String r = server.arg("range");
+  uint32_t now = nowT(), t0, t1, step;
+  if (r == "yday") { t1 = dayStartOf(now); t0 = prevDay(t1); step = 300; }
+  else if (r == "week") { step = 1800; t1 = now - now % step + step; t0 = t1 - 336 * step; }
+  else if (r == "month") { step = 10800; t1 = now - now % step + step; t0 = t1 - 248 * step; }
+  else { r = "today"; t0 = dayStartOf(now); t1 = nextDay(t0); step = 300; }
+  const bool est = wpm.flow > 0;
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  String c; c.reserve(2200);
+  c = "{\"range\":\""; c += r; c += "\",\"t0\":"; c += t0; c += ",\"t1\":"; c += t1; c += ",\"step\":"; c += step;
+  c += ",\"now\":"; c += now; c += ",\"pts\":[";
+  auto chunk = [&]() { if (c.length() > 2000) { server.sendContent(c); c = ""; } };
+  struct Slot { uint32_t t, comp, starts, heat, dhw, lock, rec, wh; double ts[WPM_NT]; uint32_t tn[WPM_NT]; bool any; } cur;
+  bool first = true;
+  auto reset = [&](uint32_t t) { memset(&cur, 0, sizeof cur); cur.t = t; };
+  auto emit = [&]() {
+    if (!cur.any) return;
+    if (!first) c += ',';
+    first = false;
+    c += '['; c += cur.t;
+    for (int k = 0; k < WPM_NT; k++) { c += ','; if (cur.tn[k]) c += (int)lround(cur.ts[k] / cur.tn[k]); else c += "null"; }
+    c += ','; c += cur.comp; c += ','; c += cur.starts; c += ','; c += cur.heat; c += ','; c += cur.dhw; c += ','; c += cur.lock;
+    c += ','; c += cur.rec; c += ',';
+    if (est) c += cur.wh; else c += "null";
+    c += ']';
+    chunk();
+  };
+  auto addT = [&](const int16_t *tp, uint32_t w) { for (int k = 0; k < WPM_NT; k++) if (tp[k] != NOVAL) { cur.ts[k] += (double)tp[k] * w; cur.tn[k] += w; } };
+  reset(t0);
+  uint32_t whTenth = 0;   // minutes carry 0.1 Wh
+  if (step < 10800) {
+    eachWpmMin(t0, t1, [&](const WpmMin &m) {
+      uint32_t st = t0 + (m.t - t0) / step * step;
+      if (st != cur.t) { cur.wh = (whTenth + 5) / 10; emit(); reset(st); whTenth = 0; }
+      addT(m.tp, 1);
+      cur.comp += m.comp; cur.starts += m.starts; cur.heat += m.heat; cur.dhw += m.dhw; cur.lock += m.lock; cur.rec += 60;
+      whTenth += m.wh; cur.any = true;
+    });
+    cur.wh = (whTenth + 5) / 10;
+    emit();
+  } else {
+    eachWpmHour(t0, t1, [&](const WpmHour &h) {
+      uint32_t st = t0 + (h.t - t0) / step * step;
+      if (st != cur.t) { emit(); reset(st); }
+      addT(h.tp, h.n);
+      cur.comp += h.comp; cur.starts += h.starts; cur.heat += h.heat; cur.dhw += h.dhw; cur.lock += h.lock; cur.rec += h.n * 60UL;
+      cur.wh += h.wh; cur.any = true;
+    });
+    emit();
+  }
+  c += "],\"days\":[";
+  first = true;
+  eachWpmDay(dayStartOf(t0), t1, [&](const WpmDay &d) {
+    if (!first) c += ',';
+    first = false;
+    auto t10 = [&](int16_t v) { if (v == NOVAL) c += "null"; else c += v; };
+    c += '['; c += d.t; c += ','; c += d.comp; c += ','; c += d.starts; c += ','; c += d.maxH;
+    c += ','; t10(d.tp[0]); c += ','; t10(d.oMin); c += ','; t10(d.oMax);
+    c += ','; c += d.heat; c += ','; c += d.dhw; c += ',';
+    if (est) c += d.wh; else c += "null";
+    c += ','; c += d.el; c += ','; c += d.n * 60UL; c += ']';
+    chunk();
+  });
+  // Lock / fault intervals from the change log (2 days before t0, so one that started earlier is found)
+  struct Iv { uint32_t a, b; uint8_t type, code; };
+  std::vector<Iv> iv;
+  int openF = -1, openL = -1;
+  auto close = [&](int &o, uint32_t t) { if (o >= 0) { iv[o].b = t; o = -1; } };
+  char p[24];
+  uint32_t e0 = t0 > 2 * 86400UL ? t0 - 2 * 86400UL : 0;
+  for (uint32_t m = monthStartOf(e0); m < t1; m = nextMonth(m)) {
+    pathWpm(p, 'e', m);
+    readRecs(FW, p, sizeof(WpmEv), e0, t1, [&](const uint8_t *b) {
+      WpmEv e; memcpy(&e, b, sizeof e);
+      uint8_t flt = e.st == 255 ? 0 : e.flt, lk = e.st == 255 ? 0 : e.lock;
+      if (openF >= 0 && iv[openF].code != flt) close(openF, e.t);
+      if (openL >= 0 && iv[openL].code != lk) close(openL, e.t);
+      if (flt && openF < 0) { iv.push_back({e.t, 0, 1, flt}); openF = iv.size() - 1; }
+      if (lk && openL < 0) { iv.push_back({e.t, 0, 0, lk}); openL = iv.size() - 1; }
+      if (iv.size() > 300) { iv.erase(iv.begin(), iv.begin() + 100); openF = openF >= 100 ? openF - 100 : -1; openL = openL >= 100 ? openL - 100 : -1; }
+    });
+  }
+  c += "],\"ev\":[";
+  first = true;
+  int shown = 0;
+  for (int i = (int)iv.size() - 1; i >= 0 && shown < 50; i--) {
+    const Iv &x = iv[i];
+    if (x.b && x.b <= t0) continue;
+    if (!first) c += ',';
+    first = false; shown++;
+    c += '['; c += x.a; c += ','; if (x.b) c += x.b; else c += "null";
+    c += ','; c += x.type; c += ','; c += x.code; c += ",\"";
+    const char *n = x.type ? wpmName(WPM_FLT, sizeof WPM_FLT / sizeof *WPM_FLT, x.code) : wpmName(WPM_LOCK, sizeof WPM_LOCK / sizeof *WPM_LOCK, x.code);
+    c += jsonEsc(*n ? String(n) : String(x.type ? "fault " : "lock ") + x.code); c += "\"]";
+    chunk();
+  }
+  c += "]}";
+  server.sendContent(c);
+  server.sendContent("");
 }
 
 // ============================================================ web: pages
@@ -4874,16 +5280,21 @@ void setup() {
   dbgBegin();   // same I2C bus, started by relays.begin()
 
   fsOk = LittleFS.begin(true);
+  FM.ok = fsOk;
+  // Heat pump history: own partition "wpm" (partitions.csv), formatted on the first mount
+  FW.ok = wpmLfs.begin(true, "/wpmfs", 5, "wpm");
+  if (FW.ok) { for (const char *d : {"/m", "/h", "/d", "/e"}) if (!wpmLfs.exists(d)) wpmLfs.mkdir(d); }
+  else Serial.println("WARNING: wpm partition not available (old partition table?), no heat pump history.");
   if (fsOk) {
     const char *dirs[] = {"/m", "/h", "/d", "/ir", "/dbm", "/dbh", "/dbe", "/bsm", "/bsd"};
     for (const char *d : dirs) if (!LittleFS.exists(d)) LittleFS.mkdir(d);
     const char *old[] = {"/hpm", "/hph", "/hpe"};   // heat pump history before the Debug tab: not migrated
-    for (const char *d : old) if (LittleFS.exists(d)) { rmFiles(d); LittleFS.rmdir(d); addLog("Removed old heat pump history %s", d); }
-    stoGuard();   // low space only; retention once the time is known
+    for (const char *d : old) if (LittleFS.exists(d)) { rmFiles(FM, d); LittleFS.rmdir(d); addLog("Removed old heat pump history %s", d); }
   } else {
     Serial.println("WARNING: LittleFS not available, history disabled.");
   }
 
+  stoGuard();   // low space only; retention once the time is known
   irsend.begin();
   irrecv.setUnknownThreshold(12);   // shorter unknown bursts are noise
 
@@ -4934,6 +5345,8 @@ void setup() {
   server.on("/api/dbg", HTTP_GET, handleDbg);
   server.on("/api/dbg/hist", HTTP_GET, handleDbgHist);
   server.on("/api/wpm", HTTP_GET, handleWpmGet);
+  server.on("/api/wpm/hist", HTTP_GET, handleWpmHist);
+  server.on("/api/wpm/clear", HTTP_POST, [] { if (!FW.ok) { sendErr("heat pump flash not available"); return; } wpmClear(); sendOk(); });
   server.on("/api/bs", HTTP_GET, handleBsGet);
   server.on("/api/bs/mode", HTTP_POST, handleBsMode);
   server.on("/api/bs/hist", HTTP_GET, handleBsHist);

@@ -9,22 +9,22 @@ https://github.com/hankerila-MA/HKL-EA8
 # Build and flash
 The sketch needs the ESP32 core (Arduino-ESP32 3.x or 4.0), the **PCF8574 library** (Renzo Mischianti) and **IRremoteESP8266** (split ACs over IR).
 
-`partitions.csv` in the sketch folder replaces the core's partition table: one 2.5 MB app instead of two 1.25 MB OTA slots (OTA is not used). Settings (NVS) and LittleFS keep their place, so history and recorded IR commands survive the switch. The board definition still says 1.25 MB, and the sketch is bigger (~1.35 MB), so the size limit has to be raised: once per computer with `boards.local.txt` (below), or with `--build-property` on each CLI compile.
+`partitions.csv` in the sketch folder replaces the core's partition table: one 1.625 MB app instead of two 1.25 MB OTA slots (OTA is not used), plus an 896 KB partition `wpm` for the heat pump history. Settings (NVS) and LittleFS keep their place, so history and recorded IR commands survive the switch. The board definition still says 1.25 MB, and the sketch is bigger (~1.41 MB), so the size limit has to be raised to 1703936 (the app partition; a bigger sketch then fails to build instead of overwriting the heat pump history): once per computer with `boards.local.txt` (below), or with `--build-property` on each CLI compile.
 
 ## Raise the size limit (once per computer)
 Create `boards.local.txt` next to the ESP32 core's `boards.txt`, in `%LOCALAPPDATA%\Arduino15\packages\esp32\hardware\esp32\<version>\`, with this line:
 
 ```
-nodemcu-32s.upload.maximum_size=2621440
+nodemcu-32s.upload.maximum_size=1703936
 ```
 
 Install the ESP32 core first (see below), then run this in **PowerShell**; it writes the file into every installed core version:
 
 ```powershell
-Get-ChildItem "$env:LOCALAPPDATA\Arduino15\packages\esp32\hardware\esp32" -Directory | ForEach-Object { Set-Content "$($_.FullName)\boards.local.txt" "nodemcu-32s.upload.maximum_size=2621440" }
+Get-ChildItem "$env:LOCALAPPDATA\Arduino15\packages\esp32\hardware\esp32" -Directory | ForEach-Object { Set-Content "$($_.FullName)\boards.local.txt" "nodemcu-32s.upload.maximum_size=1703936" }
 ```
 
-Restart the Arduino IDE afterwards. A core update installs into a new version folder: run the command again. Only use this with sketches that bring their own `partitions.csv`; with the default partitions a 2.5 MB sketch does not fit.
+Restart the Arduino IDE afterwards. A core update installs into a new version folder: run the command again. Only use this with sketches that bring their own `partitions.csv`; with the default partitions a 1.6 MB sketch does not fit.
 
 ## Arduino IDE
 1. **File → Preferences → Additional boards manager URLs:** `https://espressif.github.io/arduino-esp32/package_esp32_index.json`
@@ -50,7 +50,7 @@ Plug the board in over USB, find its port, then compile, flash (replace `COMx`) 
 
 ```bash
 arduino-cli board list
-arduino-cli compile --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .
+arduino-cli compile --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=1703936 .
 arduino-cli upload  --fqbn esp32:esp32:nodemcu-32s -p COMx .
 arduino-cli monitor -p COMx -c baudrate=115200
 ```
@@ -58,7 +58,7 @@ arduino-cli monitor -p COMx -c baudrate=115200
 Or compile and flash in one step:
 
 ```bash
-arduino-cli compile --upload -p COMx --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=2621440 .
+arduino-cli compile --upload -p COMx --fqbn esp32:esp32:nodemcu-32s --build-property upload.maximum_size=1703936 .
 ```
 
 With `boards.local.txt` in place, `--build-property ...` can be left out. Close the IDE's Serial Monitor before uploading from the CLI (and the other way round): only one program can hold the COM port.
@@ -97,6 +97,6 @@ The planned Telegram bot follows the same rule: the ESP32 only makes outgoing co
 1. by pass as ByPass cond — done (ByPass cond mode, issue #2)
 2. control air conditioners over IR — done (Split ACs tab, up to 8, one per relay)
 3. vent for basement — done (Basement tab, relay 8, issue #12)
-4. connect to Telegram bot
+4. connect to Telegram bot — done (issues #5, #7, #8, #9, #16)
 5. fix timer to be able to schedule on in one day and off in next day — done (off earlier than on runs past midnight)
 

@@ -146,16 +146,19 @@ works only from J/L/M, so treat it as untested on H.
 
 ## Firmware notes
 
-- Phase 1 (read-only) is in the firmware: `wpmPoll()`, settings under NVS key `"wpm"`, `GET /api/wpm`. The WPM gets its
+- Phases 1 and 2 (read-only, Heat pump tab, history on the `wpm` partition) are in the firmware: `wpmPoll()`, settings under
+  NVS key `"wpm"`, `GET /api/wpm`, `GET /api/wpm/hist`. The WPM gets its
   own link state; a silent WPM does not touch the HRV link counters.
 - A WPM transaction blocks the loop like an HRV one. Every `wpm.poll` s (default 10): status 13–14 (probe), temperatures
   27–43, lock 94, coils 56–99 and 125–126 = 5 requests. Every 5 min: 19–22, 64–71, 129–160 (2 requests), 228–236.
 - Writes (phase 3): only through a single `wpmWrite()` with range checks, read-back and logging. Don't write on the live
   unit without asking the user. `mbWriteSingleAt` (FC06) and `mbWriteCoilAt` (FC05) are there.
 
-## Commissioning (no UI yet)
+## Commissioning
 
-1. Enable it: `curl -X POST http://192.168.1.200/api/config -d section=wpm -d on=1 -d addr=1`
+The settings below are on the Heat pump tab → Connection; the curl lines do the same.
+
+1. Enable it: `curl -X POST http://192.168.1.200/api/config -d section=wpm -d on=1 -d addr=3`
    The address must differ from the HRV (14) and, while the basement vent is on, from its sensors (default 1 and 2).
 2. Compare `curl http://192.168.1.200/api/wpm` with the WPM display: `t.out` against the outdoor temperature.
    - Values one register off (e.g. `t.out` shows the return setpoint): set `ofs=-1`.

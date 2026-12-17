@@ -33,7 +33,8 @@ main{max-width:1100px;margin:0 auto;padding:14px}
 .big{font-size:34px;font-weight:700;line-height:1.1}
 .unit{font-size:16px;color:var(--mut);font-weight:400}
 .temps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
-@media(max-width:700px){.temps{grid-template-columns:repeat(2,1fr)}}
+.temps.c5{grid-template-columns:repeat(5,1fr)}
+@media(max-width:700px){.temps,.temps.c5{grid-template-columns:repeat(2,1fr)}}
 .t{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
 .t .lbl{font-size:12px;color:var(--mut);display:flex;justify-content:space-between}
 .power{display:flex;align-items:center;gap:16px}
@@ -62,6 +63,7 @@ input[type=number]{width:80px}
 .changed{background:var(--warnbg)}
 .note{background:var(--bluebg);border-left:4px solid var(--blue);padding:8px 12px;border-radius:4px;font-size:13px;margin:8px 0}
 .note.warn{background:var(--warnbg);border-color:var(--warn)}
+.note.err{background:var(--errbg);border-color:var(--err);color:var(--err);font-weight:600}
 .switch{position:relative;display:inline-block;width:42px;height:24px}
 .switch input{display:none}
 .slider{position:absolute;inset:0;background:#cfd6dc;border-radius:24px;cursor:pointer;transition:.2s}
@@ -73,7 +75,7 @@ input[type=number]{width:80px}
 .bar>div{height:100%;background:var(--acc)}
 .bypass-vis{font-size:12px;color:var(--mut);margin-top:4px}
 /* ---- energy charts ---- */
-#energy,#dbg,#bsmt{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
+#energy,#dbg,#bsmt,#hp{--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--grid:#e6e5e1;
  --series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#eda100}
 .ev-seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden}
 .ev-seg button{border:0;background:#fff;padding:6px 12px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
@@ -524,11 +526,108 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
 <!-- ================= HEAT PUMP ================= -->
 <section class="tab" id="hp">
-  <div class="card">
-    <h3>Heat pump</h3>
-    <div class="note" style="margin:0">Heat pump over Modbus: coming (#10).</div>
-    <div class="mut" style="margin-top:8px">The X1/X2 inputs and the compressor NTC moved to the <a href="#" onclick="show('dbg');return false">Debug</a> tab, with their history.</div>
+  <div class="note warn" id="hpMsgTop" style="display:none"></div>
+  <div class="note err" id="hpFault" style="display:none"></div>
+  <div class="temps c5" id="hpTemps"></div>
+  <div class="grid" style="margin-top:12px">
+    <div class="card">
+      <h3>State <span class="reg">R14 · R94 · R134</span></h3>
+      <div class="big" id="hpSt" style="font-size:24px">--</div>
+      <div class="mut" id="hpStSub"></div>
+      <table style="margin-top:8px">
+        <tr><td>Operating mode</td><td id="hpMode">--</td></tr>
+        <tr><td>Hot water block</td><td id="hpBlock">--</td></tr>
+        <tr><td>Link</td><td id="hpLink">--</td></tr>
+      </table>
+    </div>
+    <div class="card">
+      <h3>Outputs and inputs <span class="reg">coils 56–99</span></h3>
+      <div class="comp" id="hpComp"></div>
+      <div class="flags" id="hpOuts" style="margin-top:10px"></div>
+      <div class="mut" style="margin-top:10px">Inputs</div>
+      <div class="flags" id="hpIns" style="margin-top:4px"></div>
+    </div>
+    <div class="card">
+      <h3>Today</h3>
+      <table id="hpToday"></table>
+      <div class="mut" style="margin-top:6px" id="hpTodayNote"></div>
+    </div>
   </div>
+
+  <div class="row" style="justify-content:space-between;margin-top:12px">
+    <div class="ev-seg" id="hpRange">
+      <button data-r="today" class="on">Today</button><button data-r="yday">Yesterday</button>
+      <button data-r="week">Week</button><button data-r="month">Month</button>
+    </div>
+    <div class="row" style="margin:0">
+      <span class="mut" id="hpStore"></span>
+      <button class="btn dng" onclick="hpClear()">Clear heat pump history</button>
+    </div>
+  </div>
+  <div class="note warn" id="hpMsg" style="display:none"></div>
+  <div class="card">
+    <h3>Temperatures <span class="mut" style="text-transform:none;letter-spacing:0" id="hpTempSub"></span></h3>
+    <div class="ev-legend" id="hpTempLeg"></div>
+    <div class="ev-chart" id="hpTemp"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Operation <span class="mut" style="text-transform:none;letter-spacing:0" id="hpOpSub"></span></h3>
+    <div class="ev-legend" id="hpOpLeg"></div>
+    <div class="ev-chart" id="hpOp"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Statistics <span class="mut" style="text-transform:none;letter-spacing:0" id="hpStatSub"></span></h3>
+    <div id="hpStats" style="overflow-x:auto"></div>
+    <div class="mut" style="margin-top:6px" id="hpEstNote"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Faults and locks <span class="mut" style="text-transform:none;letter-spacing:0" id="hpEvSub"></span></h3>
+    <div id="hpEvents"></div>
+  </div>
+
+  <div class="grid" style="margin-top:12px">
+    <div class="card">
+      <h3>Counters <span class="reg">R64–R71 · R228–R236</span></h3>
+      <table id="hpHours"></table>
+      <div class="mut" style="margin-top:6px" id="hpKwh"></div>
+    </div>
+    <div class="card">
+      <h3>Estimates</h3>
+      <table>
+        <tr><td>Water flow, heating circuit</td><td><input type="number" id="hpFlow" min="0" max="10" step="0.1"> m³/h <span class="mut">0 = off</span></td></tr>
+        <tr><td>Compressor electric power</td><td><input type="number" id="hpKw" min="0.1" max="20" step="0.1"> kW</td></tr>
+        <tr><td>Electricity price</td><td id="hpPrice">--</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">The WPM has no heat meter here, so the heat is estimated: 1.163 × water flow × (flow − return) kW while the compressor runs.
+        Electricity = compressor run time × its power. COP = heat / electricity. They are shown as ≈ and hidden while the water flow is 0.
+        Take the flow from the circulation pump's display or the commissioning report. Changes apply to new records only.</div>
+      <div class="row"><button class="btn pri" onclick="saveHp()">Save</button></div>
+    </div>
+    <div class="card">
+      <h3>Connection <span class="reg">RS485</span></h3>
+      <div class="row"><label class="switch"><input type="checkbox" id="hpOn"><span class="slider"></span></label> <b>Read the heat pump manager</b></div>
+      <table style="margin-top:8px">
+        <tr><td>Modbus address</td><td><input type="number" id="hpAddr" min="1" max="247"></td></tr>
+        <tr><td>Read registers with</td><td><select id="hpFc"><option value="3">FC03 holding registers</option><option value="4">FC04 input registers</option></select></td></tr>
+        <tr><td>Address offset</td><td><select id="hpOfs"><option value="0">0 (number = address)</option><option value="-1">−1 (number − 1)</option></select></td></tr>
+        <tr><td>Temperatures</td><td><select id="hpTs"><option value="0">×0.1 °C</option><option value="1">whole °C</option></select></td></tr>
+        <tr><td>Registers per request</td><td><input type="number" id="hpBlk" min="1" max="20"></td></tr>
+        <tr><td>Read every</td><td><input type="number" id="hpPoll" min="5" max="120"> s</td></tr>
+      </table>
+      <div id="hpLinkTbl" style="margin-top:8px"></div>
+      <div class="note" style="margin-bottom:0">Dimplex WPM (Carel pCO2, software H) with the LWPM 410 card, on the same A/B pair as the HRV.
+        On the WPM: Menu + Enter → Modem: protocol Modbus, this address, 4800 baud. The address must differ from the HRV (14) and the basement sensors.
+        Offset, temperature format and block size are settled once at commissioning (compare with the WPM display).</div>
+      <div class="row"><button class="btn pri" onclick="saveHp()">Save</button></div>
+    </div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <h3>Registers read <span class="mut" style="text-transform:none;letter-spacing:0" id="hpRawSub"></span></h3>
+    <details><summary>Show all values (for commissioning)</summary><div id="hpRaw" style="margin-top:8px"></div></details>
+  </div>
+  <div class="mut" style="margin-top:8px">History: minutes (8 days), hours (12 months), days (5 years) and a log of state and fault changes (3 months),
+    on a flash partition of their own; written while the WPM answers and the controller knows the time. Shaded columns show when the compressor ran.
+    Control (operating mode, hot water stop, heating curve) follows in the next step.</div>
 </section>
 
 <!-- ================= DEBUG ================= -->
@@ -824,6 +923,7 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
  if(t=='energy')loadEnergy();
  if(t=='dbg')loadDbg();
  if(t=='bsmt')loadBs();
+ if(t=='hp')loadHp();
  if(t=='splits')loadSplits();
  if(t=='tg')loadTg();
  if(t=='adv'){renderRegs();loadLog();loadStorageTbl()}}
@@ -1305,22 +1405,23 @@ async function loadEnergy(){
   $('evMsg').style.display='none';EV.data=d;renderEnergy();loadStorage()}
 // /api/storage: fs[] = {name, total, used, low, stop, dirs: [path, what, bytes, files, days kept], guard: [s ago, text] | null}
 const kb=b=>b<1024*1024?Math.round(b/1024)+' KB':(b/1048576).toFixed(2)+' MB';
-const stoSum=(s,pre)=>{const f=s.fs.find(x=>x.name=='main');return f?f.dirs.filter(d=>pre.includes(d[0])).reduce((a,d)=>a+d[2],0):0};
+const stoSum=(s,pre,fs)=>{const f=s.fs.find(x=>x.name==(fs||'main'));return f?f.dirs.filter(d=>!pre||pre.includes(d[0])).reduce((a,d)=>a+d[2],0):0};
 async function loadStorage(){const s=await get('/api/storage');if(!s.ok){$('evStore').textContent='';return}
   const f=s.fs.find(x=>x.name=='main');
   $('evStore').textContent=`History ${kb(stoSum(s,['/m','/h','/d']))} · flash ${kb(f.used)} of ${kb(f.total)} used`}
 const STO_COL={'/m':'#2a78d6','/h':'#2a78d6','/d':'#2a78d6','/dbm':'#eb6834','/dbh':'#eb6834','/dbe':'#eb6834',
-  '/ir':'#1baf7a','/wm':'#eda100','/wh':'#eda100','/we':'#eda100'};
+  '/ir':'#1baf7a'};
+const stoCol=(f,d)=>f.name=='wpm'?'#eda100':STO_COL[d]||'var(--mut)';
 const keepTxt=d=>!d?'always':d%365==0&&d>=730?d/365+' years':d>=60?Math.round(d/30.4)+' months':d+' days';
 async function loadStorageTbl(){const s=await get('/api/storage');if(!s.ok){$('stoTbl').textContent='Not available: '+(s.err||'error');return}
   let h='';
   for(const f of s.fs){const free=f.total-f.used,other=f.used-f.dirs.reduce((a,d)=>a+d[2],0),low=free<f.low;
     h+=`<div class="row" style="justify-content:space-between;margin-top:${h?14:0}px"><b>${f.name=='main'?'Main flash':esc(f.name.toUpperCase())+' flash'}</b>`+
       `<span class="mut">${kb(f.used)} of ${kb(f.total)} used · ${kb(free)} free ${low?flag(free<f.stop?'writing stopped':'low space','err'):''}</span></div>`;
-    h+='<div class="stobar">'+f.dirs.map(d=>`<div title="${esc(d[1])}: ${kb(d[2])}" style="width:${100*d[2]/f.total}%;background:${STO_COL[d[0]]||'var(--mut)'};border-right:1px solid #fff"></div>`).join('')+
+    h+='<div class="stobar">'+f.dirs.map(d=>`<div title="${esc(d[1])}: ${kb(d[2])}" style="width:${100*d[2]/f.total}%;background:${stoCol(f,d[0])};border-right:1px solid #fff"></div>`).join('')+
       `<div title="Settings and file system: ${kb(other)}" style="width:${100*Math.max(0,other)/f.total}%;background:#b9c2ca"></div></div>`;
     h+='<table><tr><th>Folder</th><th>Contents</th><th>Files</th><th>Size</th><th>Kept</th></tr>';
-    for(const d of f.dirs)h+=`<tr><td style="font-family:monospace"><span class="ev-key" style="background:${STO_COL[d[0]]||'var(--mut)'}"></span> ${esc(d[0])}</td>`+
+    for(const d of f.dirs)h+=`<tr><td style="font-family:monospace"><span class="ev-key" style="background:${stoCol(f,d[0])}"></span> ${esc(d[0])}</td>`+
       `<td>${esc(d[1])}</td><td>${d[3]}</td><td>${kb(d[2])}</td><td>${keepTxt(d[4])}</td></tr>`;
     h+=`<tr><td class="mut" colspan="3">Settings, file system overhead</td><td>${kb(Math.max(0,other))}</td><td></td></tr></table>`;
     if(f.guard)h+=`<div class="mut" style="margin-top:4px">Storage check ${dur(f.guard[0])} ago: ${esc(f.guard[1])}</div>`}
@@ -1613,14 +1714,15 @@ function bsSlotTxt(d,G,i){const t=bsSlotT(d,G,i)*1000,o=(t,x)=>new Date(t).toLoc
   if(d.range=='year')return o(t,{weekday:'short',day:'numeric',month:'short',year:'numeric'});
   return o(t,{weekday:'short',day:'numeric',month:'short'})+', '+o(t,hh)+'–'+o(t+d.step*1000,hh)}
 // o: series [{name,color,v[],dash}], unit, dec, refs [{v,label}]
-function bsChart(el,d,G,o){const n=G.length;
+// band: shaded columns {k: seconds index, n: recorded seconds index, color, name} (default: the basement fan)
+function bsChart(el,d,G,o){const n=G.length,bd=o.band||{k:5,n:6,color:BS_FAN,name:'Fan'};
   const all=o.series.flatMap(s=>s.v).filter(v=>v!=null);
   if(!all.length){evEmpty(el,'No data for this period yet');return}
   for(const r of o.refs||[])all.push(r.v);
   const W=960,H=230,ml=44,mr=16,mt=12,mb=26,iw=W-ml-mr,ih=H-mt-mb,sw=iw/n;
   const tk=evTicks(Math.min(...all),Math.max(...all),4),lo=tk[0],hi=tk[tk.length-1],X=i=>ml+(i+.5)*sw,Y=v=>mt+ih-(v-lo)/(hi-lo)*ih;
   let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${o.aria}, ${BS_TXT[d.range]}">`;
-  G.forEach((p,i)=>{if(p&&p[5]>0)s+=`<rect x="${ml+i*sw}" y="${mt}" width="${Math.max(1,sw)+.3}" height="${ih}" fill="${BS_FAN}" opacity="${(.08+.22*Math.min(1,p[5]/p[6])).toFixed(2)}"/>`});
+  G.forEach((p,i)=>{if(p&&p[bd.k]>0)s+=`<rect x="${ml+i*sw}" y="${mt}" width="${Math.max(1,sw)+.3}" height="${ih}" fill="${bd.color}" opacity="${(.08+.22*Math.min(1,p[bd.k]/p[bd.n])).toFixed(2)}"/>`});
   for(const v of tk)s+=`<line x1="${ml}" x2="${ml+iw}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--grid)"/><text x="${ml-8}" y="${Y(v)+4}" text-anchor="end">${v}${o.unit}</text>`;
   for(const k of bsTicks(d,G)){const x=ml+k.i*sw,a=d.step==300?(k.i==0?'start':k.i==n?'end':'middle'):(k.i>n*.93?'end':'start');
     s+=`<line x1="${x}" x2="${x}" y1="${mt}" y2="${mt+ih}" stroke="var(--grid)"/><text x="${a=='start'&&d.step>300?x+4:x}" y="${H-6}" text-anchor="${a}">${k.l}</text>`}
@@ -1643,7 +1745,7 @@ function bsChart(el,d,G,o){const n=G.length;
     if(!q)rows.push(evTipRow('transparent','No data','—'));
     else{o.series.forEach(se=>{const v=se.v[i];rows.push(evTipRow(se.color,se.name,v==null?'—':v.toFixed(o.dec)+' '+o.unit.trim()))});
       if(o.extra)o.extra(q).forEach(x=>rows.push(x));
-      rows.push(evTipRow(BS_FAN,'Fan',q[5]?dbgDur(q[5])+(q[6]>q[5]?' of '+dbgDur(q[6]):''):'off',1))}
+      rows.push(evTipRow(bd.color,bd.name,q[bd.k]?dbgDur(q[bd.k])+(q[bd.n]>q[bd.k]?' of '+dbgDur(q[bd.n]):''):'off',1))}
     tip.replaceChildren(...rows);evPlaceTip(tip,svg,x,W)};
   svg.onpointerleave=()=>{tip.style.display='none';xh.setAttribute('visibility','hidden');dots.forEach(c=>c.setAttribute('visibility','hidden'))}}
 function renderBsCharts(){const d=BS.data,c=BS.live&&BS.live.cfg;
@@ -1675,6 +1777,154 @@ function renderBsStats(d){const P=d.pts;$('bsStSub').textContent=BS_TXT[d.range]
     `</table><div class="row" style="margin-top:8px">Fan ran <b>${dbgDur(run)}</b> <span class="mut">${rec?Math.round(100*run/rec)+' % of the recorded time':''}</span></div>`}
 setInterval(()=>{if(TAB=='bsmt'&&!document.hidden)loadBsLive()},3000);
 setInterval(()=>{if(TAB=='bsmt'&&!document.hidden)loadBs(false)},60000);   // keeps the settings being edited
+
+// ---------- heat pump manager (WPM) ----------
+// /api/wpm: live values (null = not read), cfg, today, counters, raw registers (r / c = [number, value])
+// /api/wpm/hist: pts [t, outdoor, flow, return, return setpoint, hot water, brine out (x10), compressor s, starts, heating s,
+//   hot water s, lock / fault s, recorded s, ≈ heat Wh]; days [t, compressor s, starts, max starts / h, outdoor avg, min, max (x10),
+//   heating s, hot water s, ≈ heat Wh, ≈ el Wh, recorded s]; ev [start, end (null = still on), 0 lock / 1 fault, code, text]
+const HP={range:'today',data:null,live:null};
+const HP_C={out:'var(--series-1)',flow:'var(--series-2)',ret:'var(--series-3)',dhw:'var(--series-4)',comp:'#1f78c8'};
+const HP_MODE=['Summer (heating off)','Auto (winter)','Vacation','Party','2nd heat generator','Cooling'];
+const HP_OP=[{name:'Heating',color:'#eb6834'},{name:'Hot water',color:'#2a78d6'},{name:'Lock / fault',color:'#eda100'},{name:'Compressor off',color:'#e6e5e1'}];
+const HP_OUT=[['prim','Primary pump M11'],['heat','Heating pump M13'],['dhw','Hot water pump M18'],['hg2','2nd heat generator E10'],['flange','Flange heater E9'],
+  ['comp2','Compressor 2'],['circ','Circulation pump M16'],['heat2','Heating pump M15'],['heat3','Heating pump M14'],['pool','Pool pump M19'],
+  ['m21o','Mixer M21 opens'],['m21c','Mixer M21 closes'],['m22o','Mixer M22 opens'],['m22c','Mixer M22 closes'],['n9','Room thermostat changeover N9'],
+  ['coolPrim','Primary pump cooling M12'],['cool','Cooling pump M17']];
+const HP_HRS=[['comp1','Compressor 1'],['comp2','Compressor 2'],['prim','Primary pump M11'],['hg2','2nd heat generator E10'],['heat','Heating pump M13'],
+  ['dhw','Hot water pump M18'],['flange','Flange heater E9'],['pool','Pool pump M19']];
+const hpF=(v,d=1)=>v==null?'--':v.toFixed(d);
+const hpKwh=wh=>wh==null?'—':'≈ '+(wh/1000).toFixed(wh<10000?1:0)+' kWh';
+const hpCop=(h,e)=>h==null||!e?'—':'≈ '+(h/e).toFixed(1);
+const hpEst=()=>HP.live&&HP.live.cfg.flow>0;
+async function loadHp(fill=true){const [l,h]=await Promise.all([get('/api/wpm'),get('/api/wpm/hist',{range:HP.range})]);
+  if(l&&l.cfg){HP.live=l;renderHpLive();if(fill)fillHpCfg()}
+  HP.data=h&&h.pts?h:null;$('hpMsg').style.display=HP.data?'none':'block';
+  if(!HP.data)$('hpMsg').textContent='History not available: '+(h&&h.err||'error')+'. It is recorded only while the WPM answers and the controller knows the time (NTP).';
+  renderHpCharts();loadHpStore()}
+async function loadHpLive(){const l=await get('/api/wpm');if(l&&l.cfg){HP.live=l;renderHpLive()}}
+async function loadHpStore(){const s=await get('/api/storage');$('hpStore').textContent=s.ok?'Heat pump history '+kb(stoSum(s,null,'wpm')):''}
+function hpTile(name,reg,v,sub,color){const t=evEl('div','t');
+  t.innerHTML=`<div class="lbl"><span>${color?`<span class="ev-key" style="background:${color}"></span> `:''}${name}</span><span class="reg">${reg}</span></div>`+
+    `<div class="big">${hpF(v)}<span class="unit">°C</span></div><div class="mut">${sub}</div>`;return t}
+function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{},i=l.i||{},s=l.set||{};
+  const top=!l.on?'Reading the heat pump manager is off. Switch it on under Connection below.':
+    !ok?`No answer from the WPM (address ${c.addr}): ${l.link.err}. Check the wiring, the LWPM 410 card and the Modem settings on the WPM.`:'';
+  $('hpMsgTop').style.display=top?'block':'none';$('hpMsgTop').textContent=top;
+  $('hpFault').style.display=l.flt?'block':'none';$('hpFault').textContent=l.flt?`⚠ Fault ${l.flt}: ${l.fltn}`:'';
+  const sp=v=>v==null?null:'setpoint '+hpF(v)+' °C';
+  $('hpTemps').replaceChildren(hpTile('Outdoor','R27',t.out,'sensor R1',HP_C.out),hpTile('Flow','R31',t.flow,'sensor R9',HP_C.flow),
+    hpTile('Return','R29',t.ret,sp(t.retSet)||'sensor R2',HP_C.ret),hpTile('Hot water','R30',t.dhw,sp(t.dhwSet)||'sensor R3',HP_C.dhw),
+    hpTile('Water/Brine out','R41',t.src,'heat source outlet R6'));
+  $('hpSt').textContent=ok&&l.stn?l.stn[0].toUpperCase()+l.stn.slice(1):'--';
+  $('hpSt').className='big'+(o.comp1?' on':'');
+  $('hpStSub').textContent=ok&&l.st!=null?`status ${l.st}`+(l.st==10?`, lock reason ${l.lock}`:''):'';
+  $('hpMode').textContent=s.mode==null?'--':(HP_MODE[s.mode]||'mode '+s.mode)+(s.mode==2?`, ${s.vac} days`:s.mode==3?`, ${s.party} h`:'');
+  $('hpBlock').textContent=i.time1==null?'--':i.time1||i.time2?'active (hot water locked)':'not active';
+  $('hpLink').innerHTML=!l.on?'off':ok?flag('answers','on')+` <span class="mut">addr ${c.addr}, ${l.link.ago} s ago</span>`:flag('no answer','err');
+  const run=o.comp1==1;
+  $('hpComp').className='comp'+(run?' run':'');
+  $('hpComp').innerHTML=`${SPL_FAN_SVG}<span>${o.comp1==null?'Compressor --':run?'<b>Compressor running</b>':'Compressor off'}</span>`;
+  // the six main outputs always, the rest only while on
+  $('hpOuts').innerHTML=HP_OUT.filter((x,k)=>k<5||o[x[0]]==1).map(x=>flag(x[1],o[x[0]]==1?'on':'')).join('');
+  $('hpIns').innerHTML=[['evu','Utility lock (EVU)','warn'],['ext','External lock','warn'],['dhwTh','Hot water thermostat','on'],['poolTh','Pool thermostat','on']]
+    .filter(x=>x[0]!='poolTh'||i.poolTh==1).map(x=>flag(x[1]+(i[x[0]]==null?' --':''),i[x[0]]==1?x[2]:'')).join('');
+  const d=l.today,est=c.flow>0;
+  $('hpToday').innerHTML=!d?'<tr><td class="mut">No data yet</td></tr>':
+    `<tr><td>Compressor</td><td><b>${dbgDur(d.comp)}</b></td></tr>`+
+    `<tr><td>Starts</td><td>${d.starts} <span class="mut">max ${d.maxH} in an hour</span></td></tr>`+
+    `<tr><td>Heating / hot water</td><td>${dbgDur(d.heat)} / ${dbgDur(d.dhw)}</td></tr>`+
+    (est?`<tr><td>Heat</td><td>${hpKwh(d.kwh*1000)}</td></tr><tr><td>Electricity</td><td>${hpKwh(d.el*1000)}</td></tr><tr><td>COP</td><td>${hpCop(d.kwh,d.el)}</td></tr>`:'');
+  $('hpTodayNote').textContent=est?'≈ = estimate, see Estimates below.':'Set the water flow under Estimates to see heat, electricity and COP.';
+  const H=l.hours||{},hd=l.hoursD||{},hmo=l.hoursM||{},hv=v=>v==null?'—':v;
+  $('hpHours').innerHTML='<tr><th>Run hours</th><th>Total</th><th>Today</th><th>This month</th></tr>'+
+    HP_HRS.filter(x=>H[x[0]]!=null&&(H[x[0]]>0||x[0]=='comp1')).map(x=>`<tr><td>${x[1]}</td><td><b style="white-space:nowrap">${H[x[0]]} h</b></td><td>${hv(hd[x[0]])}</td><td>${hv(hmo[x[0]])}</td></tr>`).join('')||
+    '<tr><td colspan="4" class="mut">Not read yet (every 5 minutes)</td></tr>';
+  const k=l.kwh||{},kz=k.heat==null?'':k.heat||k.dhw||k.pool?`Heat amount from the WPM: heating ${k.heat} kWh, hot water ${k.dhw} kWh`+(k.pool?`, pool ${k.pool} kWh`:''):
+    'The WPM reports no heat amounts (no pressure sensors or heat meter), so the estimates below are used.';
+  $('hpKwh').textContent=kz;
+  $('hpPrice').innerHTML=CFG&&CFG.en?`${CFG.en.ep} UAH/kWh <a href="#" onclick="show('energy');return false">(Energy tab)</a>`:'--';
+  const L=l.link;
+  $('hpLinkTbl').innerHTML=`<table><tr><th>Reads OK</th><th>Errors</th><th>Last answer</th><th>Last error</th></tr>`+
+    `<tr><td>${L.okc}</td><td>${L.errc}</td><td>${L.ago>=0?dur(L.ago)+' ago':'never'}</td><td class="${L.errAgo>=0&&!ok?'errtxt':''}">${L.errAgo>=0?esc(L.err)+', '+dur(L.errAgo)+' ago':'none'}</td></tr></table>`;
+  $('hpRawSub').textContent=l.r.length?`${l.r.length} registers, ${l.c.length} coils`+(l.abs.length+l.absC.length?`, ${l.abs.length+l.absC.length} not available`:''):'none yet';
+  const s16=v=>v>32767?v-65536:v;
+  $('hpRaw').innerHTML=(l.r.length?'<table><tr><th>Register</th><th>Raw</th><th>Signed</th><th>÷10</th></tr>'+
+      l.r.map(x=>`<tr><td>R${x[0]}</td><td>${x[1]}</td><td>${s16(x[1])}</td><td>${(s16(x[1])/10).toFixed(1)}</td></tr>`).join('')+'</table>':'')+
+    (l.c.length?`<div class="mut" style="margin-top:8px">Coils ON: ${l.c.filter(x=>x[1]).map(x=>x[0]).join(', ')||'none'}</div>`:'')+
+    (l.abs.length||l.absC.length?`<div class="mut" style="margin-top:4px">Not available (skipped): ${l.abs.map(x=>'R'+x).concat(l.absC.map(x=>'coil '+x)).join(', ')}</div>`:'')}
+function fillHpCfg(){const c=HP.live.cfg,v=(id,x)=>$(id).value=x;
+  $('hpOn').checked=!!c.on;v('hpAddr',c.addr);v('hpFc',c.fc);v('hpOfs',c.ofs);v('hpTs',c.ts);v('hpBlk',c.blk);v('hpPoll',c.poll);v('hpFlow',c.flow);v('hpKw',c.kw)}
+async function saveHp(){const n=id=>$(id).value;
+  const q={section:'wpm',on:$('hpOn').checked?1:0,addr:n('hpAddr'),fc:n('hpFc'),ofs:n('hpOfs'),ts:n('hpTs'),blk:n('hpBlk'),poll:n('hpPoll'),flow:n('hpFlow'),kw:n('hpKw')};
+  if(done(await call('/api/config',q),'Heat pump settings saved'))loadHp()}
+$('hpRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;HP.range=r;
+  [...$('hpRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadHp(false)};
+async function hpClear(){
+  if(!confirm('Delete all heat pump history on the controller? The settings stay. This cannot be undone.'))return;
+  if(done(await call('/api/wpm/clear'),'Heat pump history cleared'))loadHp(false)}
+// operation strip: one column per slot, split by heating / hot water / lock / off seconds; starts as ticks on top
+function hpOpChart(el,d,G){const n=G.length;
+  if(!G.some(p=>p)){evEmpty(el,'No data for this period yet');return}
+  const W=960,H=110,ml=44,mr=16,mt=16,mb=26,iw=W-ml-mr,ih=H-mt-mb,sw=iw/n,maxS=Math.max(1,...G.map(p=>p?p[8]:0));
+  let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Heat pump operation, ${BS_TXT[d.range]}">`;
+  G.forEach((p,i)=>{if(!p)return;const rec=p[12],parts=[p[9],p[10],p[11],Math.max(0,rec-p[9]-p[10]-p[11])];let y=mt;
+    parts.forEach((v,k)=>{if(v<=0)return;const h=ih*v/rec;s+=`<rect x="${ml+i*sw}" y="${y.toFixed(1)}" width="${Math.max(1,sw)+.3}" height="${h.toFixed(1)}" fill="${HP_OP[k].color}"/>`;y+=h});
+    if(p[8])s+=`<rect x="${ml+i*sw+sw*.2}" y="${mt-3-8*p[8]/maxS}" width="${Math.max(1,sw*.6)}" height="${8*p[8]/maxS}" fill="var(--text-secondary)"/>`});
+  for(const k of bsTicks(d,G)){const x=ml+k.i*sw,a=d.step==300?(k.i==0?'start':k.i==n?'end':'middle'):(k.i>n*.93?'end':'start');
+    s+=`<line x1="${x}" x2="${x}" y1="${mt}" y2="${mt+ih}" stroke="var(--surface-1)"/><text x="${a=='start'&&d.step>300?x+4:x}" y="${H-6}" text-anchor="${a}">${k.l}</text>`}
+  s+=`<text x="${ml-8}" y="${mt+ih/2+4}" text-anchor="end">state</text>`;
+  const nowI=(d.now-d.t0)/d.step;
+  if(nowI>0&&nowI<n)s+=`<line x1="${ml+nowI*sw}" x2="${ml+nowI*sw}" y1="${mt}" y2="${mt+ih}" stroke="var(--text-secondary)" stroke-dasharray="4 4"/>`;
+  s+=`<rect x="${ml}" y="${mt}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
+  el.innerHTML=s;const tip=evEl('div','ev-tip');el.append(tip);const svg=el.querySelector('svg');
+  svg.onpointermove=e=>{const r=svg.getBoundingClientRect(),sx=(e.clientX-r.left)*W/r.width,i=Math.max(0,Math.min(n-1,Math.floor((sx-ml)/sw))),q=G[i];
+    const rows=[evEl('div','h',bsSlotTxt(d,G,i))];
+    if(!q)rows.push(evTipRow('transparent','No data','—'));
+    else{[q[9],q[10],q[11]].forEach((v,k)=>{if(v)rows.push(evTipRow(HP_OP[k].color,HP_OP[k].name,dbgDur(v),1))});
+      rows.push(evTipRow('transparent','Compressor starts',String(q[8])));
+      if(q[13]!=null)rows.push(evTipRow('transparent','Heat',hpKwh(q[13])))}
+    tip.replaceChildren(...rows);evPlaceTip(tip,svg,ml+(i+.5)*sw,W)};
+  svg.onpointerleave=()=>{tip.style.display='none'}}
+function renderHpCharts(){const d=HP.data;
+  if(!d){for(const id of ['hpTemp','hpOp'])evEmpty($(id),'No data');$('hpStats').replaceChildren();$('hpEvents').replaceChildren();return}
+  const G=bsGrid(d),col=k=>G.map(p=>p&&p[k]!=null?p[k]/10:null);
+  const step=d.step==300?'5-minute':d.step==1800?'30-minute':'3-hour';
+  $('hpTempSub').textContent=step+' averages';$('hpOpSub').textContent='per '+step.replace('-',' ').replace('minute','min').replace('hour','h')+' slot';
+  const comp={k:7,n:12,color:HP_C.comp,name:'Compressor'};
+  evLegend('hpTempLeg',[{name:'Outdoor',color:HP_C.out},{name:'Flow',color:HP_C.flow},{name:'Return',color:HP_C.ret},{name:'Return setpoint',color:HP_C.ret,dash:1},
+    {name:'Hot water',color:HP_C.dhw},{name:'Compressor running',color:HP_C.comp,box:1}]);
+  bsChart($('hpTemp'),d,G,{aria:'Heat pump temperatures',unit:'°',dec:1,band:comp,
+    series:[{name:'Outdoor',color:HP_C.out,v:col(1)},{name:'Flow',color:HP_C.flow,v:col(2)},{name:'Return',color:HP_C.ret,v:col(3)},
+      {name:'Return setpoint',color:HP_C.ret,v:col(4),dash:1},{name:'Hot water',color:HP_C.dhw,v:col(5)}],
+    extra:q=>[evTipRow('transparent','Water/Brine out',q[6]==null?'—':(q[6]/10).toFixed(1)+' °'),evTipRow('transparent','Starts',String(q[8]))]});
+  evLegend('hpOpLeg',HP_OP.map(x=>({name:x.name,color:x.color,box:1})).concat([{name:'Starts (ticks on top)',color:'var(--text-secondary)',box:1}]));
+  hpOpChart($('hpOp'),d,G);
+  renderHpStats(d);renderHpEvents(d)}
+function renderHpStats(d){const est=hpEst(),ep=CFG&&CFG.en?+CFG.en.ep:0,D=d.days.slice().reverse();
+  $('hpStatSub').textContent=BS_TXT[d.range];
+  if(!D.length){$('hpStats').innerHTML='<div class="mut">No data</div>';$('hpEstNote').textContent='';return}
+  const day=t=>new Date(t*1000).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}),o=v=>v==null?'—':(v/10).toFixed(1);
+  const row=(n,x,bold)=>{const td=bold?'th':'td';return`<tr><${td}>${n}</${td}><td>${dbgDur(x[1])}</td><td>${x[2]}</td><td>${x[3]}</td>`+
+    `<td>${o(x[4])} <span class="mut">${o(x[5])} … ${o(x[6])}</span></td><td>${dbgDur(x[7])}</td><td>${dbgDur(x[8])}</td>`+
+    (est?`<td>${hpKwh(x[9])}</td><td>${hpKwh(x[10])}</td><td>${hpCop(x[9],x[10])}</td><td>${x[10]&&ep?'≈ '+(x[10]/1000*ep).toFixed(0)+' UAH':'—'}</td>`:'')+'</tr>'};
+  let h='<table><tr><th>Day</th><th>Compressor</th><th>Starts</th><th>Max / h</th><th>Outdoor avg (min … max)</th><th>Heating</th><th>Hot water</th>'+
+    (est?'<th>Heat</th><th>Electricity</th><th>COP</th><th>Cost</th>':'')+'</tr>';
+  for(const x of D)h+=row(day(x[0]),x);
+  if(D.length>1){const sum=k=>D.reduce((a,x)=>a+(x[k]||0),0),rec=sum(11),
+      avg=D.reduce((a,x)=>a+x[4]*x[11],0)/rec,T=[0,sum(1),sum(2),Math.max(...D.map(x=>x[3])),Math.round(avg),Math.min(...D.map(x=>x[5])),Math.max(...D.map(x=>x[6])),
+      sum(7),sum(8),est?sum(9):null,sum(10),rec];
+    h+=row('Total',T,1)}
+  $('hpStats').innerHTML=h+'</table>';
+  $('hpEstNote').textContent=est?`≈ estimates with ${HP.live.cfg.flow} m³/h water flow and ${HP.live.cfg.kw} kW compressor power. Max / h = most compressor starts within one clock hour.`:
+    'Max / h = most compressor starts within one clock hour. Set the water flow under Estimates to see heat, electricity and COP.'}
+function renderHpEvents(d){const E=d.ev||[];$('hpEvSub').textContent=BS_TXT[d.range];
+  const tm=t=>new Date(t*1000).toLocaleString('en-GB',{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+  $('hpEvents').innerHTML=!E.length?'<div class="mut">None in this period</div>':
+    '<table><tr><th>From</th><th>To</th><th>Duration</th><th></th><th>Reason</th></tr>'+E.map(e=>`<tr><td>${tm(e[0])}</td><td>${e[1]?tm(e[1]):'<b>still on</b>'}</td>`+
+      `<td>${dbgDur((e[1]||d.now)-e[0])}</td><td>${flag(e[2]?'fault '+e[3]:'lock '+e[3],e[2]?'err':'warn')}</td><td>${esc(e[4])}</td></tr>`).join('')+'</table>'}
+setInterval(()=>{if(TAB=='hp'&&!document.hidden)loadHpLive()},5000);
+setInterval(()=>{if(TAB=='hp'&&!document.hidden)loadHp(false)},60000);   // keeps the settings being edited
 
 // ---------- telegram ----------
 const TGMAX=10;
