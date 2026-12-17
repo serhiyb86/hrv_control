@@ -146,9 +146,22 @@ works only from J/L/M, so treat it as untested on H.
 
 ## Firmware notes
 
-- `mbRead`/`mbWriteSingle` use `cfg.addr`; they need a slave parameter. FC01 needs a bit-unpacking reader, FC05 a coil
-  writer (`FF00`/`0000`).
-- A WPM transaction blocks the loop like an HRV one; poll fast data (status, temperatures, coils: 4–5 requests) every
-  poll, run hours / heat amounts / settings every few minutes.
-- Writes: only through a single `wpmWrite()` with range checks, read-back and logging. Don't write on the live unit without
-  asking the user.
+- Phase 1 (read-only) is in the firmware: `wpmPoll()`, settings under NVS key `"wpm"`, `GET /api/wpm`. The WPM gets its
+  own link state; a silent WPM does not touch the HRV link counters.
+- A WPM transaction blocks the loop like an HRV one. Every `wpm.poll` s (default 10): status 13–14 (probe), temperatures
+  27–43, lock 94, coils 56–99 and 125–126 = 5 requests. Every 5 min: 19–22, 64–71, 129–160 (2 requests), 228–236.
+- Writes (phase 3): only through a single `wpmWrite()` with range checks, read-back and logging. Don't write on the live
+  unit without asking the user. `mbWriteSingleAt` (FC06) and `mbWriteCoilAt` (FC05) are there.
+
+## Commissioning (no UI yet)
+
+1. Enable it: `curl -X POST http://192.168.1.200/api/config -d section=wpm -d on=1 -d addr=1`
+   The address must differ from the HRV (14) and, while the basement vent is on, from its sensors (default 1 and 2).
+2. Compare `curl http://192.168.1.200/api/wpm` with the WPM display: `t.out` against the outdoor temperature.
+   - Values one register off (e.g. `t.out` shows the return setpoint): set `ofs=-1`.
+   - Temperatures 10× too small: set `ts=1`.
+   - The log says "block … timeout": lower `blk` (e.g. 10).
+   - Many entries in `abs`: try `fc=4`.
+3. Single probes without the poller: `curl -X POST http://192.168.1.200/api/raw -d slave=1 -d op=r3 -d reg=27 -d cnt=1`
+   (`op=r1` for coils). These don't count against the HRV link.
+4. Write the results into "Unknowns to settle at commissioning" above.

@@ -294,6 +294,15 @@ static_assert(sizeof(BsRec) == 15 && sizeof(BsDay) == 20, "basement record layou
 struct BsAcc { uint32_t t, ms, runMs; double s[4]; uint16_t n[4]; uint8_t st; };   // slot being built
 typedef std::function<void(const BsRec &)> BsRecCb;
 
+// Heat pump manager (#10): Dimplex WPM (Carel pCO2, software H) on the HRV RS485 bus, same baud rate, own address.
+// Read-only so far. Own NVS key "wpm". Register / coil numbers are the ones in docs/WPM_modbus.md; ofs is added to get
+// the address on the wire (0 or -1, settled at commissioning). ts: temperatures int16 x0.1 (0) or x1 (1).
+const uint32_t WPM_MAGIC = 0x57504D31;   // "WPM1"
+const int WPM_NR = 240, WPM_NC = 128;    // registers 0..239 and coils 0..127 are kept
+struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; };   // blk = max registers per request, poll s
+struct WpmRange { uint8_t coil; uint16_t lo, hi; uint8_t slow; };   // slow: every 5 min instead of every poll
+struct MbSnap { uint32_t ok, fail, errMs; String err, tx, rx; };  // Modbus counters, kept around reads of other slaves
+
 // Storage guard: one entry per history folder on the main file system. keep = days (0 = no retention), kind = file name
 // YYYYMMDD (0), YYYYMM (1), YYYY (2); prio = order of deletion on low space (0 first), -1 = never deleted by the guard.
 struct HistDir { const char *dir, *what; uint16_t keep; uint8_t kind; int8_t prio; };
@@ -420,6 +429,31 @@ BsRec bsBuf[4]; int bsBufN = 0;
 uint32_t bsLastDay = 0; bool bsHistInit = false;
 const char *BS_ST[] = {"disabled", "off", "waiting", "drying", "cooling", "warming", "blocked", "manual run"};
 const char *BS_ST_UK[] = {"вимкнено", "вимк", "очікує", "осушує", "охолоджує", "прогріває", "заблоковано", "ручний запуск"};
+
+WpmCfg wpm;
+uint16_t wpmR[WPM_NR]; bool wpmROk[WPM_NR], wpmRAbs[WPM_NR];   // value, read in the last cycle, answers "not there"
+uint8_t wpmC[WPM_NC]; bool wpmCOk[WPM_NC], wpmCAbs[WPM_NC];
+bool wpmLink = false; uint8_t wpmFails = 0; uint16_t wpmTimeoutLog = 0;   // bit per range: block timeout logged
+uint32_t wpmPollMs = 0, wpmSlowMs = 0, wpmOkMs = 0, wpmOkCnt = 0, wpmErrCnt = 0, wpmErrMs = 0;
+String wpmErr = "not read yet";
+// Probe first (status + fault): if it does not answer, the rest of the cycle is skipped
+const WpmRange WPM_RANGES[] = {
+  {0, 13, 14, 0}, {0, 27, 43, 0}, {0, 94, 94, 0}, {1, 56, 99, 0}, {1, 125, 126, 0},
+  {0, 19, 22, 1}, {0, 64, 71, 1}, {0, 129, 160, 1}, {0, 228, 236, 1},
+};
+const int WPM_NRANGE = sizeof WPM_RANGES / sizeof WPM_RANGES[0];
+const char *WPM_ST[] = {"off", "HP on heating", "HP on heating", "HP on pool", "HP on hot water", "heating + 2nd heat generator",
+  "pool + 2nd heat generator", "hot water + 2nd heat generator", "primary pump pre-run", "heating flush", "lock",
+  "lower operating limit", "low pressure limit", "low pressure shutdown", "high pressure protection", "switching cycle lock",
+  "minimum off time", "grid load", "flow monitoring", "2nd heat generator", "brine low pressure", "HP on defrost",
+  "upper operating limit", "external lock", "cooling mode", "frost protection cold", "flow limit", "dew point monitor",
+  "dew point", "passive cooling"};
+const char *WPM_LOCK[] = {"none", "outdoor temperature", "bivalent alternative", "bivalent regenerative", "return",
+  "hot water", "system check", "utility lock (EVU)"};
+const char *WPM_FLT[] = {"none", nullptr, nullptr, "compressor load", "coding", "low pressure", "antifreeze",
+  "outdoor sensor", "return sensor", "hot water sensor", "frost protection sensor", "2nd heating circuit sensor",
+  "freeze protection sensor", "brine low pressure", "primary motor protection", "flow", "hot water", "high pressure",
+  nullptr, "hot gas thermostat", "cooling operating limit", nullptr, nullptr, "temperature difference"};
 
 bool fsOk = false;
 MinAcc macc = {};
@@ -567,6 +601,8 @@ void loadConfig() {
   bsDaySavedSec = bsDay.sec;
   if (prefs.getBytesLength("bsn") == sizeof bsn) prefs.getBytes("bsn", &bsn, sizeof bsn);
   if (bsn.magic != BSN_MAGIC) bsn = {BSN_MAGIC, 1, 75, 6, 1, 5, 1, 1};
+  if (prefs.getBytesLength("wpm") == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
+  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10};
 }
 
 void bsDefaults() {
@@ -630,6 +666,7 @@ void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
 void saveBsn() { prefs.putBytes("bsn", &bsn, sizeof bsn); }
+void saveWpm() { prefs.putBytes("wpm", &wpm, sizeof wpm); }
 void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
 void saveDesiredIfDirty() {
@@ -724,21 +761,52 @@ MbErr mbReadAt(uint8_t addr, uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *o
 
 MbErr mbRead(uint8_t fc, uint16_t reg, uint16_t qty, uint16_t *out) { return mbReadAt(cfg.addr, fc, reg, qty, out); }
 
-MbErr mbWriteSingle(uint16_t reg, uint16_t val) {      // FC06
-  uint8_t req[10] = {cfg.addr, 6, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val};
+// FC01 coils / FC02 discrete inputs, out[i] = 0 or 1
+MbErr mbReadBitsAt(uint8_t addr, uint8_t fc, uint16_t reg, uint16_t qty, uint8_t *out) {
+  if (qty < 1 || qty > 256) return MB_BAD;
+  const int nb = (qty + 7) / 8;
+  uint8_t req[10] = {addr, fc, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(qty >> 8), (uint8_t)qty};
+  uint8_t rx[64]; int n;
+  MbErr e = mbTransact(req, 6, rx, sizeof rx, 5 + nb, n);
+  if (e == MB_OK) {
+    if (rx[2] != nb) return MB_BAD;
+    for (int i = 0; i < qty; i++) out[i] = (rx[3 + i / 8] >> (i % 8)) & 1;
+  }
+  return e;
+}
+
+MbErr mbWriteSingleAt(uint8_t addr, uint16_t reg, uint16_t val) {      // FC06
+  uint8_t req[10] = {addr, 6, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val};
+  uint8_t rx[64]; int n;
+  MbErr e = mbTransact(req, 6, rx, sizeof rx, 8, n);
+  if (e == MB_OK && memcmp(rx + 2, req + 2, 4) != 0) return MB_BAD;
+  return e;
+}
+MbErr mbWriteSingle(uint16_t reg, uint16_t val) { return mbWriteSingleAt(cfg.addr, reg, val); }
+
+MbErr mbWriteCoilAt(uint8_t addr, uint16_t reg, bool on) {            // FC05
+  uint8_t req[10] = {addr, 5, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(on ? 0xFF : 0), 0};
   uint8_t rx[64]; int n;
   MbErr e = mbTransact(req, 6, rx, sizeof rx, 8, n);
   if (e == MB_OK && memcmp(rx + 2, req + 2, 4) != 0) return MB_BAD;
   return e;
 }
 
-MbErr mbWriteMulti(uint16_t reg, uint16_t qty, const uint16_t *vals) {   // FC16
+MbErr mbWriteMultiAt(uint8_t addr, uint16_t reg, uint16_t qty, const uint16_t *vals) {   // FC16
   if (qty < 1 || qty > 30) return MB_BAD;
-  uint8_t req[80] = {cfg.addr, 16, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(qty >> 8), (uint8_t)qty, (uint8_t)(2 * qty)};
+  uint8_t req[80] = {addr, 16, (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(qty >> 8), (uint8_t)qty, (uint8_t)(2 * qty)};
   for (int i = 0; i < qty; i++) { req[7 + 2 * i] = vals[i] >> 8; req[8 + 2 * i] = vals[i] & 0xFF; }
   uint8_t rx[64]; int n;
   return mbTransact(req, 7 + 2 * qty, rx, sizeof rx, 8, n);
 }
+MbErr mbWriteMulti(uint16_t reg, uint16_t qty, const uint16_t *vals) { return mbWriteMultiAt(cfg.addr, reg, qty, vals); }
+
+// Reads of other slaves (basement sensors, WPM, raw scans) must not count as HRV link errors: save and restore around them
+MbSnap mbSnap() { return {mbOkCnt, mbFailCnt, mbLastErrMs, mbLastErr, mbTxHex, mbRxHex}; }
+void mbRestore(const MbSnap &s) {
+  mbOkCnt = s.ok; mbFailCnt = s.fail; mbLastErrMs = s.errMs; mbLastErr = s.err; mbTxHex = s.tx; mbRxHex = s.rx;
+}
+String mbErrText(MbErr e) { return e == MB_OK ? String("") : e == MB_EXCEPTION ? String("exception ") + mbEx : String(MB_ERR_NAME[e]); }
 
 MbErr mbWrite(uint16_t reg, uint16_t val) {
   return cfg.writeFc == 16 ? mbWriteMulti(reg, 1, &val) : mbWriteSingle(reg, val);
@@ -2983,11 +3051,11 @@ bool bsOk(const BsSen &s) { return !isnan(s.t) && !isnan(s.rh); }
 
 // One sensor read; the HRV link counters and last error stay as they were (a dead sensor is not an HRV link error)
 void bsReadOne(BsSen &s, uint8_t addr, const char *name) {
-  uint32_t ok0 = mbOkCnt, fail0 = mbFailCnt, errMs0 = mbLastErrMs; String err0 = mbLastErr, tx0 = mbTxHex, rx0 = mbRxHex;
+  MbSnap sn = mbSnap();
   uint16_t v[2];
   MbErr e = mbReadAt(addr, bs.fc, bs.reg, 2, v);
-  String err = e == MB_OK ? String("") : e == MB_EXCEPTION ? String("exception ") + mbEx : String(MB_ERR_NAME[e]);
-  mbOkCnt = ok0; mbFailCnt = fail0; mbLastErrMs = errMs0; mbLastErr = err0; mbTxHex = tx0; mbRxHex = rx0;
+  String err = mbErrText(e);
+  mbRestore(sn);
   if (e == MB_OK) {
     float t = (int16_t)v[0] / 10.0f, rh = v[1] / 10.0f;
     if (t < -40 || t > 80 || rh > 100) err = "value out of range";
@@ -3291,6 +3359,7 @@ String bsApply(BsCfg b, const char *src) {
   b.from %= 1440; b.to %= 1440;
   if (b.aIn == b.aOut) return "the two sensors need different addresses";
   if (b.aIn == cfg.addr || b.aOut == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
+  if (wpm.on && (b.aIn == wpm.addr || b.aOut == wpm.addr)) return "address " + String(wpm.addr) + " is the heat pump manager";
   if (b.tHi <= b.tLo) return "the upper temperature must be above the lower one";
   if (b.hrs && b.from == b.to) return "start and end time must differ";
   int s = splOfRelay(BS_RELAY);
@@ -3321,6 +3390,133 @@ String bsSetMode(int m, int mins, const char *src) {
     addLog("%s: basement vent %s", src, m ? "off" : "auto");
   }
   bsTickMs = 0;
+  return "";
+}
+
+// ============================================================ heat pump manager (WPM, #10)
+// Read-only. Every wpm.poll s: status, fault, temperatures, inputs / outputs; every 5 min: run hours, heat amounts,
+// settings. Own link state: a silent WPM does not mark the HRV link down, and the HRV counters are not touched.
+// A block answered with an exception is read one by one; registers that answer "exception" alone are skipped after that.
+float wpmTemp(int r) {
+  if (r < 0 || r >= WPM_NR || !wpmROk[r]) return NAN;
+  float v = (int16_t)wpmR[r] * (wpm.ts ? 1.0f : 0.1f);
+  return (v < -60 || v > 150) ? NAN : v;
+}
+int wpmReg(int r) { return r >= 0 && r < WPM_NR && wpmROk[r] ? (int)wpmR[r] : -1; }
+int wpmCoil(int c) { return c >= 0 && c < WPM_NC && wpmCOk[c] ? wpmC[c] : -1; }
+const char *wpmName(const char *const *t, int n, int v) { return v >= 0 && v < n && t[v] ? t[v] : ""; }
+String wpmStTxt() {
+  int s = wpmReg(14);
+  if (s < 0) return "";
+  String r = wpmName(WPM_ST, sizeof WPM_ST / sizeof *WPM_ST, s);
+  if (!r.length()) r = "status " + String(s);
+  int l = wpmReg(94);
+  if (s == 10 && l > 0) { String n = wpmName(WPM_LOCK, sizeof WPM_LOCK / sizeof *WPM_LOCK, l); r += ": " + (n.length() ? n : String(l)); }
+  return r;
+}
+String wpmFltTxt() {
+  int f = wpmReg(13);
+  if (f <= 0) return "";
+  String n = wpmName(WPM_FLT, sizeof WPM_FLT / sizeof *WPM_FLT, f);
+  return n.length() ? n : "fault " + String(f);
+}
+
+void wpmForget() {
+  memset(wpmROk, 0, sizeof wpmROk); memset(wpmCOk, 0, sizeof wpmCOk);
+}
+
+// One request; stores the values or marks them not read. reg is the documented number.
+MbErr wpmRead(bool coil, int reg, int q) {
+  int a = reg + wpm.ofs;
+  if (a < 0) return MB_BAD;
+  MbErr e;
+  if (coil) { uint8_t b[64]; e = mbReadBitsAt(wpm.addr, 1, a, q, b); if (e == MB_OK) memcpy(wpmC + reg, b, q); }
+  else { uint16_t b[20]; e = mbReadAt(wpm.addr, wpm.fc, a, q, b); if (e == MB_OK) memcpy(wpmR + reg, b, 2 * q); }
+  bool *ok = coil ? wpmCOk : wpmROk;
+  for (int i = 0; i < q; i++) ok[reg + i] = e == MB_OK;
+  if (e == MB_OK) wpmOkCnt++;
+  else { wpmErrCnt++; wpmErr = mbErrText(e); wpmErrMs = millis(); }
+  return e;
+}
+
+// Returns false when the first request of the range got no valid answer (used for the probe)
+bool wpmReadRange(int gi) {
+  const WpmRange &g = WPM_RANGES[gi];
+  bool *abs = g.coil ? wpmCAbs : wpmRAbs;
+  const int maxQ = g.coil ? 64 : constrain(wpm.blk, 1, 20);
+  bool firstOk = true, first = true;
+  for (int a = g.lo; a <= g.hi;) {
+    if (abs[a]) { a++; continue; }
+    int q = 1;
+    while (a + q <= g.hi && !abs[a + q] && q < maxQ) q++;
+    MbErr e = wpmRead(g.coil, a, q);
+    if (first) { first = false; firstOk = e == MB_OK || e == MB_EXCEPTION; }
+    if (e == MB_EXCEPTION && q > 1) {   // something in the block is not there: find it
+      for (int k = a; k < a + q; k++) {
+        if (wpmRead(g.coil, k, 1) == MB_EXCEPTION) {
+          abs[k] = true;
+          addLog("WPM: %s %d not available (%s), skipped", g.coil ? "coil" : "R", k, wpmErr.c_str());
+        }
+      }
+    } else if (e == MB_EXCEPTION) {
+      abs[a] = true;
+      addLog("WPM: %s %d not available (%s), skipped", g.coil ? "coil" : "R", a, wpmErr.c_str());
+    } else if (e != MB_OK && q > 1 && !(wpmTimeoutLog & (1 << gi))) {
+      wpmTimeoutLog |= 1 << gi;
+      addLog("WPM: %s %d-%d: %s (block of %d; try a smaller block size)", g.coil ? "coils" : "R", a, a + q - 1, wpmErr.c_str(), q);
+    }
+    if (gi == 0 && e != MB_OK && e != MB_EXCEPTION) return false;   // probe: stop at once
+    a += q;
+  }
+  return firstOk;
+}
+
+void wpmPoll() {
+  MbSnap sn = mbSnap();
+  uint32_t ms = millis();
+  wpmPollMs = ms;
+  bool ok = wpmReadRange(0);
+  if (ok) {
+    bool slow = !wpmSlowMs || ms - wpmSlowMs >= 300000;
+    if (slow) wpmSlowMs = ms;
+    for (int i = 1; i < WPM_NRANGE; i++) if (!WPM_RANGES[i].slow || slow) wpmReadRange(i);
+    wpmFails = 0; wpmOkMs = millis();
+    if (!wpmLink) { wpmLink = true; addLog("WPM link up: addr %u", wpm.addr); }
+  } else {
+    if (wpmFails < 255) wpmFails++;
+    if (wpmFails >= 3) {
+      wpmForget(); wpmSlowMs = 0;
+      if (wpmLink) { wpmLink = false; addLog("WPM link lost: %s", wpmErr.c_str()); }
+    }
+  }
+  mbRestore(sn);
+}
+
+void wpmTick() {
+  if (!wpm.on || pollNow) return;   // an HRV write wants the bus first
+  if (wpmPollMs && millis() - wpmPollMs < wpm.poll * 1000UL) return;
+  wpmPoll();
+}
+
+// Checks and stores new settings. Returns an error text, empty when saved.
+String wpmApply(WpmCfg w, const char *src) {
+  w.on = w.on ? 1 : 0;
+  if (w.fc != 4) w.fc = 3;
+  w.ofs = w.ofs < 0 ? -1 : 0;
+  w.ts = w.ts ? 1 : 0;
+  w.blk = constrain(w.blk, 1, 20); w.poll = constrain(w.poll, 5, 120);
+  if (w.addr < 1 || w.addr > 247) return "address must be 1..247";
+  if (w.addr == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
+  if (bs.on && (w.addr == bs.aIn || w.addr == bs.aOut)) return "address " + String(w.addr) + " is a basement sensor";
+  bool reset = w.on != wpm.on || w.addr != wpm.addr || w.fc != wpm.fc || w.ofs != wpm.ofs || w.blk != wpm.blk;
+  wpm = w;
+  saveWpm();
+  if (reset) {   // read everything again with the new settings
+    wpmForget(); memset(wpmRAbs, 0, sizeof wpmRAbs); memset(wpmCAbs, 0, sizeof wpmCAbs);
+    wpmLink = false; wpmFails = 0; wpmPollMs = wpmSlowMs = 0; wpmTimeoutLog = 0; wpmErr = "not read yet";
+  }
+  addLog("%s: heat pump manager saved (%s, addr %u, FC%u, offset %d, block %u)", src, wpm.on ? "enabled" : "disabled",
+         wpm.addr, wpm.fc, wpm.ofs, wpm.blk);
   return "";
 }
 
@@ -3532,32 +3728,49 @@ void handleAddr() {
   sendOk();
 }
 
-// Raw access: op=r3|r4 reg cnt ; op=w6 reg val ; op=w16 reg vals=a,b,c
+// Raw access: op=r1|r2 reg cnt (coils / discrete inputs, up to 64) ; op=r3|r4 reg cnt ; op=w5 reg val (0 / 1) ;
+// op=w6 reg val ; op=w16 reg vals=a,b,c. slave = Modbus address (default: the HRV); other slaves leave the HRV
+// link counters alone (commissioning scans of the WPM or the basement sensors).
 void handleRaw() {
   String op = server.arg("op");
   int reg = server.arg("reg").toInt();
   if (reg < 0 || reg > 65535) { sendErr("bad register"); return; }
+  int slave = server.hasArg("slave") && server.arg("slave").length() ? server.arg("slave").toInt() : cfg.addr;
+  if (slave < 1 || slave > 247) { sendErr("bad slave address"); return; }
+  const bool hrv = slave == cfg.addr;
+  MbSnap sn = mbSnap();
   MbErr e = MB_BAD;
   String vals;
-  if (op == "r3" || op == "r4") {
+  if (op == "r1" || op == "r2") {
+    int cnt = constrain(server.arg("cnt").toInt(), 1, 64);
+    uint8_t buf[64];
+    e = mbReadBitsAt(slave, op == "r1" ? 1 : 2, reg, cnt, buf);
+    if (e == MB_OK) for (int i = 0; i < cnt; i++) { if (i) vals += ','; vals += buf[i]; }
+  } else if (op == "r3" || op == "r4") {
     int cnt = constrain(server.arg("cnt").toInt(), 1, 30);
     uint16_t buf[30];
-    e = mbRead(op == "r3" ? 3 : 4, reg, cnt, buf);
+    e = mbReadAt(slave, op == "r3" ? 3 : 4, reg, cnt, buf);
     if (e == MB_OK) for (int i = 0; i < cnt; i++) { if (i) vals += ','; vals += buf[i]; }
+  } else if (op == "w5") {
+    e = mbWriteCoilAt(slave, reg, server.arg("val").toInt() != 0);
   } else if (op == "w6") {
-    e = mbWriteSingle(reg, (uint16_t)server.arg("val").toInt());
-    ownWriteMs = millis();
+    e = mbWriteSingleAt(slave, reg, (uint16_t)server.arg("val").toInt());
   } else if (op == "w16") {
     String parts[30]; uint16_t buf[30];
     int n = splitCsv(server.arg("vals"), parts, 30);
     for (int i = 0; i < n; i++) buf[i] = (uint16_t)parts[i].toInt();
-    e = mbWriteMulti(reg, n, buf);
-    ownWriteMs = millis();
+    e = mbWriteMultiAt(slave, reg, n, buf);
   } else { sendErr("bad op"); return; }
-  if (op[0] == 'w') { addLog("Raw %s R%d: %s", op.c_str(), reg, MB_ERR_NAME[e]); pollNow = true; }
+  String err = mbErrText(e), tx = mbTxHex, rx = mbRxHex;
+  if (!hrv) mbRestore(sn);
+  if (op[0] == 'w') {
+    addLog("Raw %s addr %d %s%d: %s", op.c_str(), slave, op == "w5" ? "coil " : "R", reg, MB_ERR_NAME[e]);
+    if (hrv) { ownWriteMs = millis(); pollNow = true; }
+  }
   String j = "{\"ok\":"; j += e == MB_OK ? "true" : "false";
-  j += ",\"vals\":["; j += vals; j += "],\"err\":\""; j += e == MB_OK ? "" : jsonEsc(mbLastErr);
-  j += "\",\"tx\":\""; j += mbTxHex; j += "\",\"rx\":\""; j += mbRxHex; j += "\"}";
+  j += ",\"slave\":"; j += slave;
+  j += ",\"vals\":["; j += vals; j += "],\"err\":\""; j += jsonEsc(err);
+  j += "\",\"tx\":\""; j += tx; j += "\",\"rx\":\""; j += rx; j += "\"}";
   sendJson(j);
 }
 
@@ -3819,6 +4032,16 @@ void handleConfigSet() {
     if (inv) dbgInOk = false;        // the next read takes the new polarity without counting a change
     if (src >= 8) dbgAnReset(src - 8);
     addLog("Debug channel %s: %s (%s)", op == "add" ? "added" : "saved", c.name, DBG_SRC[src]);
+    sendOk();
+    return;
+  } else if (sec == "wpm") {       // own key "wpm", not in cfg; only the fields it gets
+    auto num = [](const char *k, int d) { return server.hasArg(k) && server.arg(k).length() ? (int)server.arg(k).toInt() : d; };
+    WpmCfg w = wpm;
+    w.on = num("on", w.on) ? 1 : 0; w.addr = constrain(num("addr", w.addr), 0, 255); w.fc = num("fc", w.fc);
+    w.ofs = num("ofs", w.ofs); w.ts = num("ts", w.ts); w.blk = constrain(num("blk", w.blk), 1, 20);
+    w.poll = constrain(num("poll", w.poll), 5, 120);
+    String e = wpmApply(w, "Web");
+    if (e.length()) { sendErr(e); return; }
     sendOk();
     return;
   } else if (sec == "bs") {        // own key "bs", not in cfg
@@ -4531,6 +4754,66 @@ void handleBsHist() {
   server.sendContent("");
 }
 
+// ============================================================ web: heat pump manager
+// GET /api/wpm: link, decoded live values (null = not read), settings, and the raw registers / coils read
+// ("r" / "c": [number, value] pairs) for commissioning.
+void handleWpmGet() {
+  String j; j.reserve(4500);
+  auto ago = [](uint32_t t) { return t ? (long)((millis() - t) / 1000) : -1L; };
+  auto key = [&](const char *k) { if (j[j.length() - 1] != '{') j += ','; j += '"'; j += k; j += "\":"; };
+  auto iv = [&](const char *k, int v) { key(k); if (v < 0) j += "null"; else j += v; };
+  auto tv = [&](const char *k, int r) { key(k); jNum(j, wpmTemp(r), 1); };
+  j += "{\"on\":"; j += wpm.on;
+  j += ",\"link\":{\"ok\":"; j += wpmLink ? "true" : "false";
+  j += ",\"ago\":"; j += ago(wpmOkMs); j += ",\"okc\":"; j += wpmOkCnt; j += ",\"errc\":"; j += wpmErrCnt;
+  j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"errAgo\":"; j += ago(wpmErrMs);
+  j += ",\"slowAgo\":"; j += ago(wpmSlowMs); j += '}';
+  j += ",\"cfg\":{\"on\":"; j += wpm.on; j += ",\"addr\":"; j += wpm.addr; j += ",\"fc\":"; j += wpm.fc;
+  j += ",\"ofs\":"; j += wpm.ofs; j += ",\"ts\":"; j += wpm.ts; j += ",\"blk\":"; j += wpm.blk; j += ",\"poll\":"; j += wpm.poll; j += '}';
+  iv("st", wpmReg(14)); j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += '"';
+  iv("lock", wpmReg(94)); iv("flt", wpmReg(13)); j += ",\"fltn\":\""; j += jsonEsc(wpmFltTxt()); j += '"';
+  j += ",\"t\":{"; tv("out", 27); tv("ret", 29); tv("retSet", 28); tv("flow", 31); tv("dhw", 30); tv("dhwSet", 40); tv("src", 41);
+  tv("hc2Set", 32); tv("hc2", 33); tv("hc3Set", 34); tv("hc3", 35); tv("room1", 36); tv("room2", 38);
+  tv("pcFlow", 42); tv("pcRet", 43);
+  j += '}';
+  static const struct { const char *k; uint8_t c; } OUTS[] = {
+    {"comp1", 80}, {"comp2", 81}, {"prim", 82}, {"hg2", 83}, {"heat", 84}, {"dhw", 85}, {"m21o", 86}, {"m21c", 87},
+    {"circ", 88}, {"flange", 89}, {"heat2", 90}, {"m22o", 91}, {"m22c", 92}, {"heat3", 94}, {"pool", 95},
+    {"n9", 96}, {"coolPrim", 98}, {"cool", 99}};
+  j += ",\"o\":{";
+  for (auto &o : OUTS) iv(o.k, wpmCoil(o.c));
+  j += "},\"i\":{"; iv("evu", wpmCoil(56)); iv("dhwTh", wpmCoil(57)); iv("poolTh", wpmCoil(58)); iv("ext", wpmCoil(63)); iv("time1", wpmCoil(125)); iv("time2", wpmCoil(126));
+  j += "},\"hours\":{"; iv("comp1", wpmReg(64)); iv("comp2", wpmReg(65)); iv("prim", wpmReg(66)); iv("hg2", wpmReg(67)); iv("heat", wpmReg(68));
+  iv("dhw", wpmReg(69)); iv("flange", wpmReg(70)); iv("pool", wpmReg(71));
+  j += "},\"kwh\":{";
+  const char *KW[] = {"heat", "dhw", "pool"};
+  for (int k = 0; k < 3; k++) {
+    int r = 228 + 3 * k;
+    if (k) j += ',';
+    j += '"'; j += KW[k]; j += "\":";
+    if (wpmROk[r] && wpmROk[r + 1] && wpmROk[r + 2]) j += String((double)wpmR[r + 2] * 1e8 + (double)wpmR[r + 1] * 1e4 + wpmR[r], 0);
+    else j += "null";
+  }
+  // Settings as raw register values: their scales are settled at commissioning (docs/WPM_modbus.md, unknown 5)
+  j += "},\"set\":{"; iv("mode", wpmReg(134)); iv("party", wpmReg(135)); iv("vac", wpmReg(136)); iv("shift", wpmReg(129)); iv("fix", wpmReg(130));
+  iv("end", wpmReg(142)); iv("room", wpmReg(21)); iv("hyst", wpmReg(22)); iv("dhwT", wpmReg(149));
+  iv("dhwH", wpmReg(131)); iv("biv", wpmReg(19)); iv("cool", wpmReg(151));
+  j += "},\"r\":[";
+  bool f = true;
+  for (int r = 0; r < WPM_NR; r++) if (wpmROk[r]) { if (!f) j += ','; f = false; j += '['; j += r; j += ','; j += wpmR[r]; j += ']'; }
+  j += "],\"c\":[";
+  f = true;
+  for (int c = 0; c < WPM_NC; c++) if (wpmCOk[c]) { if (!f) j += ','; f = false; j += '['; j += c; j += ','; j += wpmC[c]; j += ']'; }
+  j += "],\"abs\":[";
+  f = true;
+  for (int r = 0; r < WPM_NR; r++) if (wpmRAbs[r]) { if (!f) j += ','; f = false; j += r; }
+  j += "],\"absC\":[";
+  f = true;
+  for (int c = 0; c < WPM_NC; c++) if (wpmCAbs[c]) { if (!f) j += ','; f = false; j += c; }
+  j += "]}";
+  sendJson(j);
+}
+
 // ============================================================ web: pages
 void handleRoot() {
   server.sendHeader("Cache-Control", "no-cache");
@@ -4650,6 +4933,7 @@ void setup() {
   server.on("/api/filter/reset", HTTP_POST, [] { filtReset("Web"); sendOk(); });
   server.on("/api/dbg", HTTP_GET, handleDbg);
   server.on("/api/dbg/hist", HTTP_GET, handleDbgHist);
+  server.on("/api/wpm", HTTP_GET, handleWpmGet);
   server.on("/api/bs", HTTP_GET, handleBsGet);
   server.on("/api/bs/mode", HTTP_POST, handleBsMode);
   server.on("/api/bs/hist", HTTP_GET, handleBsHist);
@@ -4676,6 +4960,7 @@ void loop() {
   splTick();
   dbgTick();
   bsTick();
+  wpmTick();
   tgTick();
   tnTick();
   saveDesiredIfDirty();
