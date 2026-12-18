@@ -300,7 +300,14 @@ typedef std::function<void(const BsRec &)> BsRecCb;
 // flow = heating water flow m³/h (0 = no heat estimate), kw = compressor electric power kW (both for the ≈ estimates).
 const uint32_t WPM_MAGIC = 0x57504D32;   // "WPM2" (WPM1 had no flow / kw)
 const int WPM_NR = 240, WPM_NC = 128;    // registers 0..239 and coils 0..127 are kept
-struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; };   // blk = max registers per request, poll s
+// ds: settings with decimals (hysteresis R22) stored x10 (1) or whole (0); added later, an older blob without it gets 1
+struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; uint8_t ds; };   // blk = max registers per request, poll s
+// Hot water block of the WPM (time function 7, registers 193..207) saved before "Stop hot water", written back on Resume.
+// Own NVS key "wpmdhw".
+const uint32_t WPD_MAGIC = 0x57504431;   // "WPD1"
+struct WpmDhwSave { uint32_t magic; uint8_t valid; uint16_t v[15]; };
+// Writable settings (FC06): kind 0 = value as is, 1 = parallel shift (raw = value + 19), 2 = decimal (x10 if wpm.ds)
+struct WpmSet { const char *k, *name; uint8_t reg; float lo, hi; uint8_t kind; };
 // History on the "wpm" partition (own LittleFS): /m/YYYYMMDD.bin minutes (8 days), /h/YYYYMM.bin hours (12 months),
 // /d/YYYY.bin days (5 years), /e/YYYYMM.bin state changes (3 months, at most 200 a day). Recorded while the WPM
 // answers and the time is valid. tp = outdoor, flow, return, return setpoint, hot water, brine out (°C x10, NOVAL);
@@ -474,6 +481,14 @@ bool wpmHistInit = false;
 WpmDay wpmTd = {}; bool wpmTdOk = false;              // today, cached for a minute
 int32_t wpmHrsD[4], wpmHrsM[4];                      // run hours today / this month (-1 = not known), same cache
 const uint8_t WPM_HREG[4] = {64, 66, 68, 69};
+WpmDhwSave wpmDhw;
+// Order matters: days / hours before the mode that uses them
+const WpmSet WPM_SETS[] = {
+  {"party", "party hours", 135, 0, 72, 0}, {"vac", "vacation days", 136, 0, 150, 0}, {"mode", "operating mode", 134, 0, 4, 0},
+  {"shift", "parallel shift", 129, -19, 19, 1}, {"fix", "fixed setpoint", 130, 18, 60, 0}, {"end", "heating curve end point", 142, 20, 70, 0},
+  {"hyst", "heating hysteresis", 22, 0.5f, 5.0f, 2}, {"dhwT", "hot water target", 149, 20, 85, 0}, {"dhwH", "hot water hysteresis", 131, 2, 15, 0},
+};
+const char *WPM_MODE[] = {"summer", "auto", "vacation", "party", "2nd heat generator", "cooling"};
 // Probe first (status + fault): if it does not answer, the rest of the cycle is skipped
 const WpmRange WPM_RANGES[] = {
   {0, 13, 14, 0}, {0, 27, 43, 0}, {0, 94, 94, 0}, {1, 56, 99, 0}, {1, 125, 126, 0},
@@ -639,8 +654,13 @@ void loadConfig() {
   bsDaySavedSec = bsDay.sec;
   if (prefs.getBytesLength("bsn") == sizeof bsn) prefs.getBytes("bsn", &bsn, sizeof bsn);
   if (bsn.magic != BSN_MAGIC) bsn = {BSN_MAGIC, 1, 75, 6, 1, 5, 1, 1};
-  if (prefs.getBytesLength("wpm") == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
-  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10, 0.0f, 3.0f};
+  size_t wl = prefs.getBytesLength("wpm");
+  wpm.magic = 0;
+  if (wl == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
+  else if (wl == offsetof(WpmCfg, ds)) { prefs.getBytes("wpm", &wpm, wl); wpm.ds = 1; }   // saved before ds existed
+  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10, 0.0f, 3.0f, 1};
+  if (prefs.getBytesLength("wpmdhw") == sizeof wpmDhw) prefs.getBytes("wpmdhw", &wpmDhw, sizeof wpmDhw);
+  if (wpmDhw.magic != WPD_MAGIC) { memset(&wpmDhw, 0, sizeof wpmDhw); wpmDhw.magic = WPD_MAGIC; }
 }
 
 void bsDefaults() {
@@ -705,6 +725,7 @@ void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
 void saveBsn() { prefs.putBytes("bsn", &bsn, sizeof bsn); }
 void saveWpm() { prefs.putBytes("wpm", &wpm, sizeof wpm); }
+void saveWpmDhw() { prefs.putBytes("wpmdhw", &wpmDhw, sizeof wpmDhw); }
 void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
 void saveDesiredIfDirty() {
@@ -3571,6 +3592,101 @@ String wpmApply(WpmCfg w, const char *src) {
   return "";
 }
 
+// ---- heat pump control (#10 phase 3): every write goes through wpmWrite()
+// One register with FC06 (the WPM has no FC16), then read back. Returns an error text, empty when the value is in.
+String wpmWrite(int reg, uint16_t raw) {
+  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  int a = reg + wpm.ofs;
+  if (a < 0) return "bad register";
+  MbSnap sn = mbSnap();
+  String err;
+  MbErr e = mbWriteSingleAt(wpm.addr, a, raw);
+  if (e != MB_OK) err = "write R" + String(reg) + ": " + mbErrText(e);
+  else {
+    uint16_t back;
+    e = mbReadAt(wpm.addr, wpm.fc, a, 1, &back);
+    if (e != MB_OK) err = "read-back R" + String(reg) + ": " + mbErrText(e);
+    else if (back != raw) err = "R" + String(reg) + " reads " + String(back) + " after writing " + String(raw);
+    if (e == MB_OK && reg < WPM_NR) { wpmR[reg] = back; wpmROk[reg] = true; }
+  }
+  mbRestore(sn);
+  return err;
+}
+
+float wpmSetDec(const WpmSet &s, uint16_t raw) {   // register value -> shown value
+  if (s.kind == 1) return (int)raw - 19;
+  if (s.kind == 2) return (int16_t)raw / (wpm.ds ? 10.0f : 1.0f);
+  return (int16_t)raw;
+}
+
+// One setting by key (WPM_SETS). Refuses when the value the WPM holds now is outside the expected range: then the
+// scale or the address offset is not what we think, and a write would put nonsense in.
+String wpmSetOne(const WpmSet &s, float v, const char *src) {
+  if (isnan(v) || v < s.lo || v > s.hi) return String(s.name) + ": out of range " + String(s.lo, s.kind == 2 ? 1 : 0) + "…" + String(s.hi, s.kind == 2 ? 1 : 0);
+  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  if (!wpmROk[s.reg]) {   // settings are read every 5 min: read this one now
+    MbSnap sn = mbSnap();
+    if (wpmRead(false, s.reg, 1) != MB_OK) { mbRestore(sn); return String(s.name) + ": cannot read R" + String(s.reg) + " (" + wpmErr + ")"; }
+    mbRestore(sn);
+  }
+  float cur = wpmSetDec(s, wpmR[s.reg]);
+  float clo = s.reg == 134 ? 0 : s.lo, chi = s.reg == 134 ? 5 : s.hi;   // the mode may be cooling (5) now
+  if (cur < clo || cur > chi)
+    return String(s.name) + ": R" + String(s.reg) + " reads " + String(wpmR[s.reg]) + ", outside " + String(clo, 0) + "…" + String(chi, 0) +
+           " - check the address offset and the scale settings, nothing written";
+  uint16_t raw = s.kind == 1 ? (uint16_t)(lroundf(v) + 19) : s.kind == 2 ? (uint16_t)(int16_t)lroundf(v * (wpm.ds ? 10 : 1)) : (uint16_t)(int16_t)lroundf(v);
+  String e = wpmWrite(s.reg, raw);
+  if (e.length()) { addLog("%s: WPM %s not set: %s", src, s.name, e.c_str()); return String(s.name) + ": " + e; }
+  if (s.reg == 134) addLog("%s: WPM operating mode set to %s", src, WPM_MODE[(int)lroundf(v)]);
+  else addLog("%s: WPM %s (R%d) set to %s", src, s.name, s.reg, String(v, s.kind == 2 ? 1 : 0).c_str());
+  return "";
+}
+
+// Hot water stop = a hot water block (time function 7) over the whole day, every day. The WPM's block (193..207) is
+// saved first (once: a second Stop does not overwrite it with our own block) and written back on Resume.
+String wpmDhwSet(bool stop, const char *src) {
+  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  String e = wpmWrite(192, 7);   // select time function 7 (hot water block)
+  if (e.length()) return e;
+  if (stop) {
+    if (!wpmDhw.valid) {
+      uint16_t v[15];
+      MbSnap sn = mbSnap();
+      int q = constrain(wpm.blk, 1, 15);
+      for (int i = 0; i < 15; i += q) {
+        int n = min(q, 15 - i);
+        MbErr r = mbReadAt(wpm.addr, wpm.fc, 193 + i + wpm.ofs, n, v + i);
+        if (r != MB_OK) { mbRestore(sn); return "cannot read the hot water block (R" + String(193 + i) + "): " + mbErrText(r); }
+      }
+      mbRestore(sn);
+      memcpy(wpmDhw.v, v, sizeof v); wpmDhw.valid = 1; saveWpmDhw();
+    }
+    const uint16_t blk[][2] = {{193, 0}, {194, 0}, {195, 23}, {196, 59}, {201, 2}, {202, 2}, {203, 2}, {204, 2}, {205, 2}, {206, 2}, {207, 2}};
+    for (auto &b : blk) {
+      e = wpmWrite(b[0], b[1]);
+      if (e.length()) { addLog("%s: WPM hot water stop failed: %s", src, e.c_str()); return e; }
+    }
+    addLog("%s: WPM hot water stopped (block 00:00-23:59 every day, old block saved)", src);
+  } else {
+    if (wpmDhw.valid) {
+      for (int i = 0; i < 15; i++) {
+        e = wpmWrite(193 + i, wpmDhw.v[i]);
+        if (e.length()) { addLog("%s: WPM hot water resume failed: %s", src, e.c_str()); return e; }
+      }
+      wpmDhw.valid = 0; saveWpmDhw();
+      addLog("%s: WPM hot water resumed (saved block written back)", src);
+    } else {
+      for (int r = 201; r <= 207; r++) {
+        e = wpmWrite(r, 1);
+        if (e.length()) { addLog("%s: WPM hot water resume failed: %s", src, e.c_str()); return e; }
+      }
+      addLog("%s: WPM hot water resumed (no saved block: block off on all days)", src);
+    }
+  }
+  wpmPollMs = 0;   // read coil 125 (block active) again soon
+  return "";
+}
+
 // ---- heat pump history (wpm partition)
 void pathWpm(char *b, char dir, uint32_t t) {   // dir m (YYYYMMDD), h / e (YYYYMM), d (YYYY)
   struct tm tm; localTm(t, tm);
@@ -4312,6 +4428,7 @@ void handleConfigSet() {
     w.on = num("on", w.on) ? 1 : 0; w.addr = constrain(num("addr", w.addr), 0, 255); w.fc = num("fc", w.fc);
     w.ofs = num("ofs", w.ofs); w.ts = num("ts", w.ts); w.blk = constrain(num("blk", w.blk), 1, 20);
     w.poll = constrain(num("poll", w.poll), 5, 120);
+    w.ds = num("ds", w.ds) ? 1 : 0;
     if (server.hasArg("flow")) w.flow = parseF(server.arg("flow"));
     if (server.hasArg("kw")) w.kw = parseF(server.arg("kw"));
     String e = wpmApply(w, "Web");
@@ -5051,7 +5168,7 @@ void handleWpmGet() {
   j += ",\"slowAgo\":"; j += ago(wpmSlowMs); j += '}';
   j += ",\"cfg\":{\"on\":"; j += wpm.on; j += ",\"addr\":"; j += wpm.addr; j += ",\"fc\":"; j += wpm.fc;
   j += ",\"ofs\":"; j += wpm.ofs; j += ",\"ts\":"; j += wpm.ts; j += ",\"blk\":"; j += wpm.blk; j += ",\"poll\":"; j += wpm.poll;
-  j += ",\"flow\":"; jNum(j, wpm.flow, 1); j += ",\"kw\":"; jNum(j, wpm.kw, 1); j += '}';
+  j += ",\"flow\":"; jNum(j, wpm.flow, 1); j += ",\"kw\":"; jNum(j, wpm.kw, 1); j += ",\"ds\":"; j += wpm.ds; j += '}';
   iv("st", wpmReg(14)); j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += '"';
   iv("lock", wpmReg(94)); iv("flt", wpmReg(13)); j += ",\"fltn\":\""; j += jsonEsc(wpmFltTxt()); j += '"';
   j += ",\"t\":{"; tv("out", 27); tv("ret", 29); tv("retSet", 28); tv("flow", 31); tv("dhw", 30); tv("dhwSet", 40); tv("src", 41);
@@ -5080,6 +5197,10 @@ void handleWpmGet() {
   j += "},\"set\":{"; iv("mode", wpmReg(134)); iv("party", wpmReg(135)); iv("vac", wpmReg(136)); iv("shift", wpmReg(129)); iv("fix", wpmReg(130));
   iv("end", wpmReg(142)); iv("room", wpmReg(21)); iv("hyst", wpmReg(22)); iv("dhwT", wpmReg(149));
   iv("dhwH", wpmReg(131)); iv("biv", wpmReg(19)); iv("cool", wpmReg(151));
+  // Control values as shown in the UI (null = not read); wr = writes possible now
+  j += "},\"ctl\":{\"wr\":"; j += wpm.on && wpmLink ? "true" : "false";
+  for (const WpmSet &st : WPM_SETS) { key(st.k); if (wpmROk[st.reg]) jNum(j, wpmSetDec(st, wpmR[st.reg]), st.kind == 2 ? 1 : 0); else j += "null"; }
+  iv("dhwStop", wpmCoil(125)); j += ",\"saved\":"; j += wpmDhw.valid ? "true" : "false";
   wpmTodayCalc();
   const char *HK[4] = {"comp1", "prim", "heat", "dhw"};
   j += "},\"hoursD\":{"; for (int k = 0; k < 4; k++) iv(HK[k], wpmHrsD[k]);
@@ -5106,6 +5227,24 @@ void handleWpmGet() {
   f = true;
   for (int c = 0; c < WPM_NC; c++) if (wpmCAbs[c]) { if (!f) j += ','; f = false; j += c; }
   j += "]}";
+  sendJson(j);
+}
+
+// POST /api/wpm/set with any of the WPM_SETS keys (party, vac, mode, shift, fix, end, hyst, dhwT, dhwH), written in
+// table order. Returns ok (all written), res [{k, ok, err}] and err (the failed ones joined).
+void handleWpmSet() {
+  String j = "{\"res\":[", errs;
+  bool all = true, first = true;
+  for (const WpmSet &st : WPM_SETS) {
+    if (!server.hasArg(st.k) || !server.arg(st.k).length()) continue;
+    String e = wpmSetOne(st, parseF(server.arg(st.k)), "Web");
+    if (!first) j += ',';
+    first = false;
+    j += "{\"k\":\""; j += st.k; j += "\",\"ok\":"; j += e.length() ? "false" : "true"; j += ",\"err\":\""; j += jsonEsc(e); j += "\"}";
+    if (e.length()) { all = false; errs += String(errs.length() ? "; " : "") + e; }
+  }
+  if (first) { sendErr("nothing to set"); return; }
+  j += "],\"ok\":"; j += all ? "true" : "false"; j += ",\"err\":\""; j += jsonEsc(errs); j += "\"}";
   sendJson(j);
 }
 
@@ -5346,6 +5485,8 @@ void setup() {
   server.on("/api/dbg/hist", HTTP_GET, handleDbgHist);
   server.on("/api/wpm", HTTP_GET, handleWpmGet);
   server.on("/api/wpm/hist", HTTP_GET, handleWpmHist);
+  server.on("/api/wpm/set", HTTP_POST, handleWpmSet);
+  server.on("/api/wpm/dhw", HTTP_POST, [] { String e = wpmDhwSet(server.arg("stop").toInt() != 0, "Web"); if (e.length()) sendErr(e); else sendOk(); });
   server.on("/api/wpm/clear", HTTP_POST, [] { if (!FW.ok) { sendErr("heat pump flash not available"); return; } wpmClear(); sendOk(); });
   server.on("/api/bs", HTTP_GET, handleBsGet);
   server.on("/api/bs/mode", HTTP_POST, handleBsMode);

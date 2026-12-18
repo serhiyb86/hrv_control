@@ -554,6 +554,50 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     </div>
   </div>
 
+  <div class="note warn" id="hpCtlOff" style="display:none;margin-top:12px">Control needs a link to the WPM.</div>
+  <div class="grid" style="margin-top:12px" id="hpCtl">
+    <div class="card">
+      <h3>Operating mode <span class="reg">R134</span></h3>
+      <div class="seg" id="hpModeSeg"><button data-m="1">Auto</button><button data-m="0">Summer</button><button data-m="2">Vacation</button><button data-m="3">Party</button><button data-m="4">2nd heat gen.</button></div>
+      <table style="margin-top:8px">
+        <tr><td>Vacation for <span class="reg">R136</span></td><td><input type="number" id="hpVac" min="1" max="150"> days</td></tr>
+        <tr><td>Party for <span class="reg">R135</span></td><td><input type="number" id="hpParty" min="1" max="72"> h</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Auto: heating and hot water by the heating curve. Summer: heating off, hot water still runs.
+        Vacation: lowered heating for the days set. Party: no lowering for the hours set. 2nd heat generator: the electric heater heats alone.
+        Vacation and Party use the number next to them; the WPM goes back to Auto when it runs out.</div>
+    </div>
+    <div class="card" id="hpDhwCard">
+      <h3>Hot water <span class="reg">R149 · R131 · block 192–207</span></h3>
+      <div class="row" style="justify-content:space-between;margin-top:0">
+        <span id="hpDhwSt" class="flag">--</span>
+        <button class="btn" id="hpDhwBtn" onclick="hpDhw()">Stop hot water</button>
+      </div>
+      <table style="margin-top:8px">
+        <tr><td>Target temperature</td><td><input type="number" id="hpDhwT" min="20" max="85" data-k="dhwT"> °C</td></tr>
+        <tr><td>Hysteresis</td><td><input type="number" id="hpDhwH" min="2" max="15" data-k="dhwH"> K</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Stop = a hot water block over the whole day, every day, until Resume. The WPM's own block times are saved first and written back on Resume.
+        It does not change the operating mode.</div>
+      <div class="row"><button class="btn pri" onclick="hpSetApply('hpDhwCard')">Apply</button></div>
+    </div>
+    <div class="card" id="hpHeatCard">
+      <h3>Heating <span class="reg">R129 · R142 · R130 · R22</span></h3>
+      <table>
+        <tr><td>Parallel shift</td><td style="white-space:nowrap"><button class="btn" onclick="hpShift(-1)">−</button>
+          <input type="number" id="hpShift" min="-19" max="19" data-k="shift" style="width:60px"> <button class="btn" onclick="hpShift(1)">+</button> K</td></tr>
+        <tr><td>Heating curve end point</td><td><input type="number" id="hpEnd" min="20" max="70" data-k="end"> °C</td></tr>
+        <tr><td>Fixed setpoint</td><td><input type="number" id="hpFix" min="18" max="60" data-k="fix"> °C</td></tr>
+        <tr><td>Hysteresis</td><td><input type="number" id="hpHyst" min="0.5" max="5" step="0.1" data-k="hyst"> K</td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Parallel shift moves the whole heating curve up or down (+1 K ≈ 1 K warmer return water). The end point is the return
+        temperature at −20 °C outdoors. The fixed setpoint is used only when the WPM is set to fixed-value control.</div>
+      <div class="row"><button class="btn pri" onclick="hpSetApply('hpHeatCard')">Apply</button></div>
+    </div>
+  </div>
+  <div class="mut" style="margin-top:6px">Changed fields are highlighted. Apply writes only those, one register at a time (FC06), and reads each back.
+    Before a write the controller checks that the current value is in the expected range, so a wrong scale cannot write nonsense. Every change is logged.</div>
+
   <div class="row" style="justify-content:space-between;margin-top:12px">
     <div class="ev-seg" id="hpRange">
       <button data-r="today" class="on">Today</button><button data-r="yday">Yesterday</button>
@@ -611,6 +655,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td>Read registers with</td><td><select id="hpFc"><option value="3">FC03 holding registers</option><option value="4">FC04 input registers</option></select></td></tr>
         <tr><td>Address offset</td><td><select id="hpOfs"><option value="0">0 (number = address)</option><option value="-1">−1 (number − 1)</option></select></td></tr>
         <tr><td>Temperatures</td><td><select id="hpTs"><option value="0">×0.1 °C</option><option value="1">whole °C</option></select></td></tr>
+        <tr><td>Settings with decimals <span class="mut">(hysteresis)</span></td><td><select id="hpDs"><option value="1">×0.1</option><option value="0">whole numbers</option></select></td></tr>
         <tr><td>Registers per request</td><td><input type="number" id="hpBlk" min="1" max="20"></td></tr>
         <tr><td>Read every</td><td><input type="number" id="hpPoll" min="5" max="120"> s</td></tr>
       </table>
@@ -627,7 +672,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   </div>
   <div class="mut" style="margin-top:8px">History: minutes (8 days), hours (12 months), days (5 years) and a log of state and fault changes (3 months),
     on a flash partition of their own; written while the WPM answers and the controller knows the time. Shaded columns show when the compressor ran.
-    Control (operating mode, hot water stop, heating curve) follows in the next step.</div>
+</div>
 </section>
 
 <!-- ================= DEBUG ================= -->
@@ -1819,6 +1864,7 @@ function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{}
   $('hpSt').textContent=ok&&l.stn?l.stn[0].toUpperCase()+l.stn.slice(1):'--';
   $('hpSt').className='big'+(o.comp1?' on':'');
   $('hpStSub').textContent=ok&&l.st!=null?`status ${l.st}`+(l.st==10?`, lock reason ${l.lock}`:''):'';
+  renderHpCtl(l);
   $('hpMode').textContent=s.mode==null?'--':(HP_MODE[s.mode]||'mode '+s.mode)+(s.mode==2?`, ${s.vac} days`:s.mode==3?`, ${s.party} h`:'');
   $('hpBlock').textContent=i.time1==null?'--':i.time1||i.time2?'active (hot water locked)':'not active';
   $('hpLink').innerHTML=!l.on?'off':ok?flag('answers','on')+` <span class="mut">addr ${c.addr}, ${l.link.ago} s ago</span>`:flag('no answer','err');
@@ -1854,9 +1900,41 @@ function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{}
     (l.c.length?`<div class="mut" style="margin-top:8px">Coils ON: ${l.c.filter(x=>x[1]).map(x=>x[0]).join(', ')||'none'}</div>`:'')+
     (l.abs.length||l.absC.length?`<div class="mut" style="margin-top:4px">Not available (skipped): ${l.abs.map(x=>'R'+x).concat(l.absC.map(x=>'coil '+x)).join(', ')}</div>`:'')}
 function fillHpCfg(){const c=HP.live.cfg,v=(id,x)=>$(id).value=x;
-  $('hpOn').checked=!!c.on;v('hpAddr',c.addr);v('hpFc',c.fc);v('hpOfs',c.ofs);v('hpTs',c.ts);v('hpBlk',c.blk);v('hpPoll',c.poll);v('hpFlow',c.flow);v('hpKw',c.kw)}
+  $('hpOn').checked=!!c.on;v('hpAddr',c.addr);v('hpFc',c.fc);v('hpOfs',c.ofs);v('hpTs',c.ts);v('hpDs',c.ds);v('hpBlk',c.blk);v('hpPoll',c.poll);v('hpFlow',c.flow);v('hpKw',c.kw);
+  fillHpCtl()}
+// control inputs: filled from the WPM's values (data-v = value read), highlighted while changed
+const HP_CTL_IN=['hpDhwT','hpDhwH','hpShift','hpEnd','hpFix','hpHyst'];
+function fillHpCtl(){const k=HP.live.ctl||{};
+  for(const id of HP_CTL_IN){const e=$(id),x=k[e.dataset.k];e.value=x==null?'':x;e.dataset.v=e.value;e.classList.remove('changed')}
+  if(k.vac)$('hpVac').value=k.vac;else if(!$('hpVac').value)$('hpVac').value=14;
+  if(k.party)$('hpParty').value=k.party;else if(!$('hpParty').value)$('hpParty').value=4}
+for(const id of HP_CTL_IN)$(id).addEventListener('input',e=>e.target.classList.toggle('changed',e.target.value!==e.target.dataset.v));
+function renderHpCtl(l){const k=l.ctl||{},wr=!!k.wr;
+  if(wr&&HP_CTL_IN.every(id=>!$(id).dataset.v&&!$(id).classList.contains('changed')))fillHpCtl();   // first values after the link came up
+  $('hpCtlOff').style.display=l.on&&!wr?'block':'none';
+  $('hpCtl').querySelectorAll('button,input').forEach(e=>e.disabled=!wr);
+  [...$('hpModeSeg').children].forEach(b=>b.classList.toggle('on',k.mode!=null&&+b.dataset.m==k.mode));
+  const st=k.dhwStop;
+  $('hpDhwSt').className='flag'+(st==1?' warn':st==0?' on':'');
+  $('hpDhwSt').textContent=st==null?'--':st?'Stopped (blocked all day)':'Running normally';
+  $('hpDhwBtn').textContent=st?'Resume hot water':'Stop hot water'}
+$('hpModeSeg').onclick=async e=>{const b=e.target.closest('button');if(!b||b.disabled)return;const m=+b.dataset.m,q={mode:m};
+  if(m==2)q.vac=$('hpVac').value;if(m==3)q.party=$('hpParty').value;
+  const txt=HP_MODE[m]+(m==2?` for ${q.vac} days`:m==3?` for ${q.party} h`:'');
+  if(!confirm(`Set the heat pump to ${txt}?`))return;
+  if(done(await call('/api/wpm/set',q),'Mode: '+txt))loadHpLive()};
+async function hpDhw(){const stop=!(HP.live.ctl&&HP.live.ctl.dhwStop);
+  if(!confirm(stop?'Stop hot water? The WPM gets a hot water block over the whole day until you resume.':'Resume hot water? The saved block times are written back.'))return;
+  if(done(await call('/api/wpm/dhw',{stop:stop?1:0}),stop?'Hot water stopped':'Hot water resumed'))loadHpLive()}
+function hpShift(d){const e=$('hpShift');e.value=Math.max(-19,Math.min(19,(+e.value||0)+d));e.classList.toggle('changed',e.value!==e.dataset.v)}
+async function hpSetApply(card){const q={},ch=[];
+  $(card).querySelectorAll('input[data-k]').forEach(e=>{if(e.value!==e.dataset.v){q[e.dataset.k]=e.value;ch.push(e)}});
+  if(!ch.length){toast('Nothing changed');return}
+  const j=await call('/api/wpm/set',q);
+  if(done(j,'Written to the WPM')){await loadHpLive();fillHpCtl()}
+  else if(j.res)for(const r of j.res)if(r.ok){const e=ch.find(x=>x.dataset.k==r.k);if(e){e.dataset.v=e.value;e.classList.remove('changed')}}}
 async function saveHp(){const n=id=>$(id).value;
-  const q={section:'wpm',on:$('hpOn').checked?1:0,addr:n('hpAddr'),fc:n('hpFc'),ofs:n('hpOfs'),ts:n('hpTs'),blk:n('hpBlk'),poll:n('hpPoll'),flow:n('hpFlow'),kw:n('hpKw')};
+  const q={section:'wpm',on:$('hpOn').checked?1:0,addr:n('hpAddr'),fc:n('hpFc'),ofs:n('hpOfs'),ts:n('hpTs'),ds:n('hpDs'),blk:n('hpBlk'),poll:n('hpPoll'),flow:n('hpFlow'),kw:n('hpKw')};
   if(done(await call('/api/config',q),'Heat pump settings saved'))loadHp()}
 $('hpRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;HP.range=r;
   [...$('hpRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadHp(false)};

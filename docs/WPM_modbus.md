@@ -151,8 +151,11 @@ works only from J/L/M, so treat it as untested on H.
   own link state; a silent WPM does not touch the HRV link counters.
 - A WPM transaction blocks the loop like an HRV one. Every `wpm.poll` s (default 10): status 13–14 (probe), temperatures
   27–43, lock 94, coils 56–99 and 125–126 = 5 requests. Every 5 min: 19–22, 64–71, 129–160 (2 requests), 228–236.
-- Writes (phase 3): only through a single `wpmWrite()` with range checks, read-back and logging. Don't write on the live
-  unit without asking the user. `mbWriteSingleAt` (FC06) and `mbWriteCoilAt` (FC05) are there.
+- Writes (phase 3, in the firmware): only through `wpmWrite()` (FC06, read-back) from `wpmSetOne()` (range check of the
+  new value and of the value the WPM holds now, logging) and `wpmDhwSet()` (Stop hot water above). Heat pump tab → Operating
+  mode / Hot water / Heating. Don't write on the live unit without asking the user.
+- To verify with the first writes: R22 hysteresis stored ×10 or whole ("Settings with decimals" on the Connection card),
+  read-back of R192 after selecting function 7, coil 125 = 1 after Stop, and the 23:59–00:00 gap (see above).
 
 ## Commissioning
 
