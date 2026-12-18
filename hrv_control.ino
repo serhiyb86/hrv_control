@@ -201,7 +201,8 @@ const uint32_t PR_MAGIC = 0x50523031;    // "PR01"
 struct PrCfg { uint32_t magic; uint8_t bs, be, bm, as, ae; };   // boost speeds and minutes, away speeds
 const uint32_t PRS_MAGIC = 0x50525331;   // "PRS1"
 struct PrRun { uint32_t magic; uint8_t m, pOn, pS, pE; uint32_t endT; };   // m 0 none, 1 boost, 2 away; endT 0 = unknown
-enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_BSRH, TN_BSCOLD, TN_BSLIM, TN_BSSEN, TN_N };
+enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_BSRH, TN_BSCOLD, TN_BSLIM, TN_BSSEN,
+             TN_HPFLT, TN_HPPRES, TN_HPLOCK, TN_HPCYC, TN_HPLINK, TN_N };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -308,6 +309,10 @@ const uint32_t WPD_MAGIC = 0x57504431;   // "WPD1"
 struct WpmDhwSave { uint32_t magic; uint8_t valid; uint16_t v[15]; };
 // Writable settings (FC06): kind 0 = value as is, 1 = parallel shift (raw = value + 19), 2 = decimal (x10 if wpm.ds)
 struct WpmSet { const char *k, *name; uint8_t reg; float lo, hi; uint8_t kind; };
+// Heat pump alerts (Telegram), own NVS key "hpn": fault, pressure protection (status 12-14), lock (status 10; the
+// utility lock only with evEvu), more than cycN compressor starts within an hour, WPM link lost / restored
+const uint32_t HPN_MAGIC = 0x48504E31;   // "HPN1"
+struct HpTn { uint32_t magic; uint8_t evFlt, evPres, evLock, evEvu, evCyc, cycN, evLink; };
 // History on the "wpm" partition (own LittleFS): /m/YYYYMMDD.bin minutes (8 days), /h/YYYYMM.bin hours (12 months),
 // /d/YYYY.bin days (5 years), /e/YYYYMM.bin state changes (3 months, at most 200 a day). Recorded while the WPM
 // answers and the time is valid. tp = outdoor, flow, return, return setpoint, hot water, brine out (°C x10, NOVAL);
@@ -482,6 +487,10 @@ WpmDay wpmTd = {}; bool wpmTdOk = false;              // today, cached for a min
 int32_t wpmHrsD[4], wpmHrsM[4];                      // run hours today / this month (-1 = not known), same cache
 const uint8_t WPM_HREG[4] = {64, 66, 68, 69};
 WpmDhwSave wpmDhw;
+HpTn hpn;
+uint32_t wpmStarts[24]; int wpmStartN = 0;           // millis of the last compressor starts (ring), for short-cycling
+uint32_t wpmLostMs = 0, wpmLockMs = 0;
+int wpmNtFlt = -1, wpmNtLock = -1, wpmNtPres = -1;    // last state the alerts saw (-1 = not yet)
 // Order matters: days / hours before the mode that uses them
 const WpmSet WPM_SETS[] = {
   {"party", "party hours", 135, 0, 72, 0}, {"vac", "vacation days", 136, 0, 150, 0}, {"mode", "operating mode", 134, 0, 4, 0},
@@ -489,6 +498,21 @@ const WpmSet WPM_SETS[] = {
   {"hyst", "heating hysteresis", 22, 0.5f, 5.0f, 2}, {"dhwT", "hot water target", 149, 20, 85, 0}, {"dhwH", "hot water hysteresis", 131, 2, 15, 0},
 };
 const char *WPM_MODE[] = {"summer", "auto", "vacation", "party", "2nd heat generator", "cooling"};
+// Bot texts (#16: every bot text in both languages)
+const char *WPM_MODE_TG[] = {"Summer", "Auto", "Vacation", "Party", "2nd heat generator", "Cooling"};
+const char *WPM_MODE_UK[] = {"Літо", "Авто", "Відпустка", "Вечірка", "2-й генератор тепла", "Охолодження"};
+const char *WPM_ST_UK[] = {"вимкнено", "ТН на опалення", "ТН на опалення", "ТН на басейн", "ТН на гарячу воду", "опалення + 2-й генератор тепла",
+  "басейн + 2-й генератор тепла", "гаряча вода + 2-й генератор тепла", "попередній запуск первинного насоса", "промивання опалення", "блокування",
+  "нижня межа роботи", "межа низького тиску", "вимкнення за низьким тиском", "захист від високого тиску", "блокування частоти вмикань",
+  "мінімальний час простою", "навантаження мережі", "контроль протоку", "2-й генератор тепла", "низький тиск розсолу", "ТН на відтаванні",
+  "верхня межа роботи", "зовнішнє блокування", "режим охолодження", "захист від замерзання", "обмеження протоку", "контроль точки роси",
+  "точка роси", "пасивне охолодження"};
+const char *WPM_LOCK_UK[] = {"немає", "зовнішня температура", "бівалентне альтернативне", "бівалентне регенеративне", "зворотна лінія",
+  "гаряча вода", "перевірка системи", "блокування енергокомпанії (EVU)"};
+const char *WPM_FLT_UK[] = {"немає", nullptr, nullptr, "навантаження компресора", "кодування", "низький тиск", "антифриз",
+  "датчик зовнішньої температури", "датчик зворотної лінії", "датчик гарячої води", "датчик захисту від замерзання", "датчик 2-го контуру опалення",
+  "датчик захисту від заморожування", "низький тиск розсолу", "захист двигуна первинного насоса", "протік", "гаряча вода", "високий тиск",
+  nullptr, "термостат гарячого газу", "межа роботи охолодження", nullptr, nullptr, "різниця температур"};
 // Probe first (status + fault): if it does not answer, the rest of the cycle is skipped
 const WpmRange WPM_RANGES[] = {
   {0, 13, 14, 0}, {0, 27, 43, 0}, {0, 94, 94, 0}, {1, 56, 99, 0}, {1, 125, 126, 0},
@@ -659,6 +683,8 @@ void loadConfig() {
   if (wl == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
   else if (wl == offsetof(WpmCfg, ds)) { prefs.getBytes("wpm", &wpm, wl); wpm.ds = 1; }   // saved before ds existed
   if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10, 0.0f, 3.0f, 1};
+  if (prefs.getBytesLength("hpn") == sizeof hpn) prefs.getBytes("hpn", &hpn, sizeof hpn);
+  if (hpn.magic != HPN_MAGIC) hpn = {HPN_MAGIC, 1, 1, 1, 0, 1, 4, 1};
   if (prefs.getBytesLength("wpmdhw") == sizeof wpmDhw) prefs.getBytes("wpmdhw", &wpmDhw, sizeof wpmDhw);
   if (wpmDhw.magic != WPD_MAGIC) { memset(&wpmDhw, 0, sizeof wpmDhw); wpmDhw.magic = WPD_MAGIC; }
 }
@@ -725,6 +751,7 @@ void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
 void saveBsn() { prefs.putBytes("bsn", &bsn, sizeof bsn); }
 void saveWpm() { prefs.putBytes("wpm", &wpm, sizeof wpm); }
+void saveHpn() { prefs.putBytes("hpn", &hpn, sizeof hpn); }
 void saveWpmDhw() { prefs.putBytes("wpmdhw", &wpmDhw, sizeof wpmDhw); }
 void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
@@ -1672,6 +1699,7 @@ void tgCommandsFor(bool uk, int64_t chat) {
     {"bypass", "ByPass cond (free cooling by bypass)", "ByPass cond (вільне охолодження через байпас)"},
     {"split", "Split ACs remote", "Пульт кондиціонерів"},
     {"basement", "Basement vent: humidity, fan", "Вентиляція підвалу: вологість, вентилятор"},
+    {"heatpump", "Heat pump: state, mode, hot water", "Тепловий насос: стан, режим, гаряча вода"},
     {"today", "Energy report for today", "Звіт за сьогодні (англійською)"},
     {"week", "Energy report for the last 7 days", "Звіт за 7 днів (англійською)"},
     {"lang", "Language: Українська / English", "Мова: українська / English"},
@@ -1759,6 +1787,96 @@ String tgBsLine() {   // one line for /status
   return t + Lc(" · fan ", " · вентилятор ") + (relayState[BS_RELAY] ? Lc("ON", "УВІМК") : Lc("OFF", "ВИМК")) + " (" + tgBsSt(bsSt) + ")";
 }
 
+// ---- heat pump in the bot
+String tgHpSt() {   // status in the user's language, with the lock reason
+  int st = wpmReg(14);
+  if (st < 0) return "—";
+  const int NS = sizeof WPM_ST / sizeof *WPM_ST, NL = sizeof WPM_LOCK / sizeof *WPM_LOCK;
+  String r = trUk ? wpmName(WPM_ST_UK, NS, st) : wpmName(WPM_ST, NS, st);
+  if (!r.length()) r = L("status ", "стан ") + String(st);
+  int l = wpmReg(94);
+  if (st == 10 && l > 0) { String n = trUk ? wpmName(WPM_LOCK_UK, NL, l) : wpmName(WPM_LOCK, NL, l); r += ": " + (n.length() ? n : String(l)); }
+  return r;
+}
+String tgHpFlt() {
+  int f = wpmReg(13);
+  if (f <= 0) return "";
+  const int NF = sizeof WPM_FLT / sizeof *WPM_FLT;
+  String n = trUk ? wpmName(WPM_FLT_UK, NF, f) : wpmName(WPM_FLT, NF, f);
+  return L("🚨 Fault ", "🚨 Аварія ") + String(f) + (n.length() ? ": " + n : String(""));
+}
+String tgHpT(int reg) { float v = wpmTemp(reg); return isnan(v) ? String("—") : String(v, 1) + " °C"; }
+String tgHpMode() { int m = wpmReg(134); return m < 0 || m > 5 ? String("—") : String(Lc(WPM_MODE_TG[m], WPM_MODE_UK[m])); }
+String tgHpDhwStop() { int c = wpmCoil(125); return c < 0 ? String("") : c ? L(" · ⛔ stopped", " · ⛔ зупинено") : String(""); }
+
+String tgHpLine() {   // one line for /status
+  if (!wpmLink) return L("⚠️ no link", "⚠️ немає зв'язку");
+  String t = tgHpSt() + (wpmCompOn() ? " · 🌀" : " · ⏸");
+  t += L(" · flow ", " · подача ") + tgHpT(31) + L(" · hot water ", " · гаряча вода ") + tgHpT(30) + tgHpDhwStop();
+  if (wpmReg(13) > 0) t += " · " + tgHpFlt();
+  return t;
+}
+
+String tgHpText() {
+  String t = L("🔥 Heat pump: ", "🔥 Тепловий насос: ");
+  if (!wpm.on) return t + L("not read (enable it on the Heat pump tab of the web UI)", "не читається (увімкніть на вкладці Heat pump веб-інтерфейсу)");
+  if (!wpmLink) return t + L("⚠️ no link to the heat pump manager (", "⚠️ немає зв'язку з менеджером ТН (") + wpmErr + ")";
+  t += tgHpSt();
+  String f = tgHpFlt();
+  if (f.length()) t += "\n" + f;
+  t += L("\n🌡 Outdoor ", "\n🌡 Надворі ") + tgHpT(27);
+  t += L("\n     Flow ", "\n     Подача ") + tgHpT(31) + L(" · Return ", " · Зворотна ") + tgHpT(29);
+  if (!isnan(wpmTemp(28))) t += L(" (set ", " (задано ") + String(wpmTemp(28), 1) + ")";
+  t += L("\n🚿 Hot water ", "\n🚿 Гаряча вода ") + tgHpT(30);
+  if (wpmROk[149]) t += L(" (target ", " (ціль ") + String(wpmR[149]) + ")";
+  t += tgHpDhwStop();
+  t += L("\nCompressor: ", "\nКомпресор: ") + (wpmCoil(80) < 0 ? String("—") : wpmCompOn() ? L("🌀 running", "🌀 працює") : L("⏸ off", "⏸ вимкнений"));
+  t += L("\nMode: ", "\nРежим: ") + tgHpMode();
+  if (wpmROk[129]) { int sh = (int)wpmR[129] - 19; t += L(" · shift ", " · зсув ") + (sh > 0 ? "+" : "") + String(sh) + " K"; }
+  wpmTodayCalc();
+  if (wpmTdOk) {
+    const WpmDay &d = wpmTd;
+    t += L("\nToday: ", "\nСьогодні: ") + tgDur(d.comp) + " · " + String(d.starts) + Lc(" starts", " запусків");
+    if (wpm.flow > 0 && d.el) t += L(" · ≈ ", " · ≈ ") + String(d.wh / 1000.0f, 0) + Lc(" kWh heat · COP ≈ ", " кВт·год тепла · COP ≈ ") + String((float)d.wh / d.el, 1);
+  }
+  return t;
+}
+
+// d = "m:<mode>", "d:1" / "d:0" (stop / resume hot water), "s+" / "s-" (parallel shift), "w+" / "w-" (hot water target)
+String tgHp(const String &d, const String &src) {
+  if (!wpm.on || !wpmLink) return L("No link to the heat pump manager", "Немає зв'язку з менеджером ТН");
+  auto set = [](const char *k) -> const WpmSet & { for (const WpmSet &s : WPM_SETS) if (!strcmp(s.k, k)) return s; return WPM_SETS[0]; };
+  String e;
+  if (d.startsWith("m:")) {
+    int m = d.substring(2).toInt();
+    if (m < 0 || m > 4) return "";
+    if (m == 2) e = wpmSetOne(set("vac"), wpmROk[136] && wpmR[136] ? wpmR[136] : 14, src.c_str());
+    if (m == 3) e = wpmSetOne(set("party"), wpmROk[135] && wpmR[135] ? wpmR[135] : 4, src.c_str());
+    if (!e.length()) e = wpmSetOne(set("mode"), m, src.c_str());
+    if (!e.length()) {
+      String r = L("Mode: ", "Режим: ") + Lc(WPM_MODE_TG[m], WPM_MODE_UK[m]);
+      if (m == 2) r += L(" for ", " на ") + String(wpmR[136]) + Lc(" days", " дн.");
+      if (m == 3) r += L(" for ", " на ") + String(wpmR[135]) + Lc(" h", " год");
+      return r;
+    }
+  } else if (d == "d:1" || d == "d:0") {
+    e = wpmDhwSet(d == "d:1", src.c_str());
+    if (!e.length()) return d == "d:1" ? L("Hot water stopped", "Гарячу воду зупинено") : L("Hot water resumed", "Гарячу воду відновлено");
+  } else if (d == "s+" || d == "s-") {
+    if (!wpmROk[129]) return L("Parallel shift not read yet", "Зсув ще не прочитано");
+    int v = (int)wpmR[129] - 19 + (d == "s+" ? 1 : -1);
+    if (v < -19 || v > 19) return L("Already at the limit", "Вже на межі");
+    e = wpmSetOne(set("shift"), v, src.c_str());
+    if (!e.length()) return L("Parallel shift ", "Зсув ") + String(v > 0 ? "+" : "") + String(v) + " K";
+  } else if (d == "w+" || d == "w-") {
+    if (!wpmROk[149]) return L("Hot water target not read yet", "Ціль гарячої води ще не прочитано");
+    int v = (int)(int16_t)wpmR[149] + (d == "w+" ? 1 : -1);
+    e = wpmSetOne(set("dhwT"), v, src.c_str());
+    if (!e.length()) return L("Hot water target ", "Ціль гарячої води ") + String(v) + " °C";
+  } else return "";
+  return L("Failed: ", "Помилка: ") + e;
+}
+
 String tgSplLine(int i) {
   const SplitUnit &u = spl[i];
   String s = u.kind == 1 ? splStateTxt(u.st)
@@ -1815,6 +1933,7 @@ String tgStatusTxt() {
   } else t += L("\n⏱ Timer off", "\n⏱ Таймер вимкнено");
   t += "\n🌬 ByPass cond: " + tgAcState();
   if (bs.on) t += L("\n💧 Basement: ", "\n💧 Підвал: ") + tgBsLine();
+  if (wpm.on) t += L("\n🔥 Heat pump: ", "\n🔥 Тепловий насос: ") + tgHpLine();
   if (tn.evFilt) t += L("\n🧽 Filter: ", "\n🧽 Фільтр: ") + (trUk ? String(filt.runMin / 60) + " год з " + String(tn.filtH) + " год" : filtTxt());
   for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
@@ -1829,7 +1948,7 @@ String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
   Agg a;
   eachHour(d0, d1, [&](const Sample &s) { a.add(s); });   // same figures as the Energy page
   String t = "<b>" + hEsc(title) + "</b>";
-  if (a.w <= 0) return t + "\nThe unit has not run." + tgReportBs(d0, d1);
+  if (a.w <= 0) return t + "\nThe unit has not run." + tgReportBs(d0, d1) + tgReportHp(d0, d1);
   float mn[3] = {NAN, NAN, NAN}, mx[3] = {NAN, NAN, NAN}; double sum[3] = {0, 0, 0}; int n[3] = {0, 0, 0};
   eachMin(d0, d1, [&](const Sample &s) {   // minute averages, so min / max are of those
     const float v[3] = {s.room, s.sup, s.out};
@@ -1849,7 +1968,31 @@ String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
   const char *const L[3] = {"Room RA   ", "Supply SA ", "Outdoor FR"};
   for (int i = 0; i < 3; i++)
     t += String("\n") + L[i] + tgF(mn[i], 1, 6) + tgF(n[i] ? sum[i] / n[i] : NAN, 1, 6) + tgF(mx[i], 1, 6);
-  return t + "</pre>" + tgReportBs(d0, d1);
+  return t + "</pre>" + tgReportBs(d0, d1) + tgReportHp(d0, d1);
+}
+
+// Heat pump part of the daily report (English, like the reports); "" without records
+String tgReportHp(uint32_t d0, uint32_t d1) {
+  if (!FW.ok) return "";
+  WpmDay a = {}; bool any = false;
+  double o = 0; uint32_t on = 0;
+  eachWpmDay(dayStartOf(d0), d1, [&](const WpmDay &d) {
+    any = true; a.comp += d.comp; a.starts += d.starts; a.heat += d.heat; a.dhw += d.dhw; a.wh += d.wh; a.el += d.el; a.lock += d.lock;
+    if (d.maxH > a.maxH) a.maxH = d.maxH;
+    if (d.tp[0] != NOVAL) { o += (double)d.tp[0] * d.n; on += d.n; }
+  });
+  if (!any) return "";
+  String t = "\n<b>🔥 Heat pump</b>\n<pre>Compressor " + tgDur(a.comp);
+  t += "\nStarts     " + String(a.starts) + " (max " + String(a.maxH) + " / h)";
+  t += "\nHeating    " + tgDur(a.heat) + "\nHot water  " + tgDur(a.dhw);
+  if (a.lock) t += "\nLocked     " + tgDur(a.lock * 60UL);
+  if (on) t += "\nOutdoor    " + String(o / on / 10.0, 1) + " °C avg";
+  if (wpm.flow > 0) {
+    t += "\n≈ Heat     " + tgF(a.wh / 1000.0f, 1, 5) + " kWh";
+    t += "\n≈ Electric " + tgF(a.el / 1000.0f, 1, 5) + " kWh";
+    if (a.el) t += "\n≈ COP      " + tgF((float)a.wh / a.el, 1, 5);
+  }
+  return t + "</pre>";
 }
 
 // Basement part of the daily report: fan time and min / avg / max of the 5-minute records; "" without records
@@ -1931,6 +2074,7 @@ const char TG_HELP[] =
   "/bypass — ByPass cond (free cooling by bypass)\n"
   "/split — split ACs remote\n"
   "/basement — basement vent: humidity, fan Auto / Off / Run\n"
+  "/heatpump — heat pump: state, mode, hot water stop, heating curve shift\n"
   "/today, /week — energy reports\n"
   "/lang — Українська / English\n\n"
   "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
@@ -1944,6 +2088,7 @@ const char TG_HELP_UK[] =
   "/bypass — ByPass cond (вільне охолодження через байпас)\n"
   "/split — пульт кондиціонерів\n"
   "/basement — вентиляція підвалу: вологість, вентилятор Авто / Вимк / Запуск\n"
+  "/heatpump — тепловий насос: стан, режим, зупинка гарячої води, зсув кривої опалення\n"
   "/today, /week — звіти по енергії (англійською)\n"
   "/lang — English / Українська\n\n"
   "Додати кондиціонер, сканувати пульт і записати команди можна на вкладці Split ACs веб-інтерфейсу.";
@@ -1960,7 +2105,7 @@ String tgPrRow() {   // Boost / Away buttons, or Stop while one runs
   return tgB(L("🚀 Boost ", "🚀 Турбо ") + String(pr.bm) + Lc(" min", " хв"), "pb") + "," + tgB(L("🏖 Away", "🏖 Нема вдома"), "pa");
 }
 
-// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "bs", "td", "wk", "help") as a new message (msgId 0) or in place.
+// Shows screen scr ("m", "st", "b", "bh", "sp", "sp:<i>", "bs", "hp", "td", "wk", "help") as a new message (msgId 0) or in place.
 // Texts follow trUk (the user's language); the reports stay in English.
 void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String &note) {
   String t, kb, back = tgB(L("« Menu", "« Меню"), "m");
@@ -1972,7 +2117,9 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB(L("Exhaust −", "Витяжка −"), "e-") + "," + tgB(L("Exhaust +", "Витяжка +"), "e+"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
-    if (bs.on) kbRow(kb, tgB(L("💧 Basement", "💧 Підвал"), "bs"));
+    if (bs.on || wpm.on)
+      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && wpm.on ? "," : "") +
+                (wpm.on ? tgB(L("🔥 Heat pump", "🔥 Тепловий насос"), "hp") : String("")));
     kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "st") + "," + back);
   } else if (scr == "b") {
     t = String("🌬 ByPass cond: ") + (ac.on ? Lc("enabled", "увімкнено") : Lc("disabled", "вимкнено"));
@@ -2062,6 +2209,20 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     }
     kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "bs") + "," + back);
     t += tgUpdated();
+  } else if (scr == "hp") {
+    t = tgHpText();
+    if (wpm.on && wpmLink) {
+      int m = wpmReg(134);
+      auto mb = [&](int i, const String &extra) { return tgB(String(m == i ? "● " : "") + Lc(WPM_MODE_TG[i], WPM_MODE_UK[i]) + extra, "hp:m:" + String(i)); };
+      int vd = wpmROk[136] && wpmR[136] ? wpmR[136] : 14, ph = wpmROk[135] && wpmR[135] ? wpmR[135] : 4;
+      kbRow(kb, mb(1, "") + "," + mb(0, ""));
+      kbRow(kb, mb(3, " " + String(ph) + Lc(" h", " год")) + "," + mb(2, " " + String(vd) + Lc(" d", " дн")));
+      kbRow(kb, wpmCoil(125) == 1 ? tgB(L("▶️ Resume hot water", "▶️ Відновити гарячу воду"), "hp:d:0") : tgB(L("⛔ Stop hot water", "⛔ Зупинити гарячу воду"), "hp:d:1"));
+      kbRow(kb, tgB(L("Shift −1 K", "Зсув −1 K"), "hp:s-") + "," + tgB(L("Shift +1 K", "Зсув +1 K"), "hp:s+"));
+      kbRow(kb, tgB(L("Hot water −1 °C", "Гаряча вода −1 °C"), "hp:w-") + "," + tgB(L("Hot water +1 °C", "Гаряча вода +1 °C"), "hp:w+"));
+    }
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "hp") + "," + back);
+    t += tgUpdated();
   } else if (scr == "td" || scr == "wk") {
     bool uk = trUk;
     trUk = false;   // the reports are in English only
@@ -2081,7 +2242,9 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB(L("📋 Status", "📋 Стан"), "st"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
-    if (bs.on) kbRow(kb, tgB(L("💧 Basement", "💧 Підвал"), "bs"));
+    if (bs.on || wpm.on)
+      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && wpm.on ? "," : "") +
+                (wpm.on ? tgB(L("🔥 Heat pump", "🔥 Тепловий насос"), "hp") : String("")));
     kbRow(kb, tgB(L("📊 Today", "📊 Сьогодні"), "td") + "," + tgB(L("📅 Week", "📅 Тиждень"), "wk"));
     kbRow(kb, tgB(L("❓ Help", "❓ Довідка"), "help") + "," + tgB(L("🇺🇦 Українська", "🇬🇧 English"), "lg"));
   }
@@ -2205,6 +2368,7 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
           : L("Basement fan on for ", "Вентилятор підвалу увімкнено на ") + String(bs.runMin) + Lc(" min", " хв");
     scr = "bs";
   }
+  else if (d.startsWith("hp:")) { toast = tgHp(d.substring(3), src); scr = "hp"; }
   else if (d.startsWith("sp:")) {
     int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
     if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = L("This AC is not set up any more", "Цей кондиціонер уже не налаштований"); scr = "sp"; }
@@ -2262,6 +2426,7 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   else if (cmd == "/bypass") tgShow(k, chat, 0, "b", "");
   else if (cmd == "/split") tgShow(k, chat, 0, "sp", "");
   else if (cmd == "/basement") tgShow(k, chat, 0, "bs", "");
+  else if (cmd == "/heatpump") tgShow(k, chat, 0, "hp", "");
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
   else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
   else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
@@ -3549,12 +3714,19 @@ void wpmPoll() {
     if (slow) wpmSlowMs = ms;
     for (int i = 1; i < WPM_NRANGE; i++) if (!WPM_RANGES[i].slow || slow) wpmReadRange(i);
     wpmFails = 0; wpmOkMs = millis();
-    if (!wpmLink) { wpmLink = true; addLog("WPM link up: addr %u", wpm.addr); }
+    if (!wpmLink) {
+      wpmLink = true; addLog("WPM link up: addr %u", wpm.addr);
+      tnClear(TN_HPLINK, "✅ Link to the heat pump manager restored (lost for " + tgDur((millis() - wpmLostMs) / 1000) + ")");
+    }
   } else {
     if (wpmFails < 255) wpmFails++;
     if (wpmFails >= 3) {
       wpmForget(); wpmSlowMs = 0;
-      if (wpmLink) { wpmLink = false; addLog("WPM link lost: %s", wpmErr.c_str()); }
+      if (wpmLink) {
+        wpmLink = false; addLog("WPM link lost: %s", wpmErr.c_str());
+        wpmLostMs = millis(); wpmNtFlt = wpmNtLock = wpmNtPres = -1;
+        if (hpn.evLink) tnAlert(TN_HPLINK, "⚠️ No link to the heat pump manager (" + wpmErr + ")");
+      }
     }
   }
   mbRestore(sn);
@@ -3565,6 +3737,44 @@ void wpmTick() {
   if (!wpm.on || pollNow) return;   // an HRV write wants the bus first
   if (wpmPollMs && millis() - wpmPollMs < wpm.poll * 1000UL) return;
   wpmPoll();
+  wpmNotify();
+}
+
+// Telegram alerts after every poll (texts in English, like all alerts)
+void wpmNotify() {
+  if (!wpmLink) return;
+  int st = wpmReg(14), flt = wpmReg(13), lk = wpmReg(94);
+  if (st < 0 || flt < 0) return;
+  if (flt != wpmNtFlt) {
+    if (flt > 0 && hpn.evFlt) {
+      String l = "🚨 Heat pump fault " + String(flt) + ": " + wpmFltTxt();
+      if (tnOpen[TN_HPFLT]) tnLine(l); else tnAlert(TN_HPFLT, l);
+    } else if (flt == 0 && wpmNtFlt > 0) tnClear(TN_HPFLT, "✅ Heat pump fault " + String(wpmNtFlt) + " cleared");
+    wpmNtFlt = flt;
+  }
+  int pres = st >= 12 && st <= 14 ? st : 0;
+  if (pres != wpmNtPres) {
+    if (pres && hpn.evPres) {
+      String l = "⚠️ Heat pump: " + String(WPM_ST[pres]);
+      if (tnOpen[TN_HPPRES]) tnLine(l); else tnAlert(TN_HPPRES, l);
+    } else if (!pres && wpmNtPres > 0) tnClear(TN_HPPRES, "✅ Heat pump pressure back to normal");
+    wpmNtPres = pres;
+  }
+  int lock = st == 10 ? max(0, lk) : 0;
+  if (lock != wpmNtLock) {
+    if (lock) {
+      wpmLockMs = millis();
+      if (hpn.evLock && (lock != 7 || hpn.evEvu)) {
+        String l = "🔒 Heat pump locked: " + String(wpmName(WPM_LOCK, sizeof WPM_LOCK / sizeof *WPM_LOCK, lock));
+        if (tnOpen[TN_HPLOCK]) tnLine(l); else tnAlert(TN_HPLOCK, l);
+      }
+    } else if (wpmNtLock > 0) tnClear(TN_HPLOCK, "🔓 Heat pump lock ended after " + tgDur((millis() - wpmLockMs) / 1000));
+    wpmNtLock = lock;
+  }
+  int n = 0;
+  for (int i = 0; i < min(wpmStartN, 24); i++) if (millis() - wpmStarts[i] < 3600000UL) n++;
+  if (n > hpn.cycN) { if (hpn.evCyc && !tnOpen[TN_HPCYC]) tnAlert(TN_HPCYC, "♻️ Heat pump short-cycling: " + String(n) + " compressor starts in the last hour (limit " + String(hpn.cycN) + ")"); }
+  else if (n <= hpn.cycN / 2) tnClear(TN_HPCYC, "✅ Heat pump starts back to " + String(n) + " in the last hour");
 }
 
 // Checks and stores new settings. Returns an error text, empty when saved.
@@ -3755,6 +3965,7 @@ void wpmSample(bool ok) {
   a.t = key;
   for (int k = 0; k < WPM_NT; k++) { float v = wpmTemp(WPM_TREG[k]); if (!isnan(v)) { a.ts[k] += v; a.tn[k]++; } }
   if (st >= 0) a.st = st;
+  if (start) { wpmStarts[wpmStartN % 24] = ms; wpmStartN++; }
   if (start && a.starts < 255) a.starts++;
   if (comp) {
     a.comp += dt;
@@ -4216,6 +4427,8 @@ void handleConfigGet() {
   j += ",\"filtH\":"; j += tn.filtH; j += ",\"health\":"; j += tn.evHealth; j += ",\"rate\":"; j += tg.rate;
   j += ",\"bsRh\":"; j += bsn.evRh; j += ",\"bsRhMax\":"; j += bsn.rhMax; j += ",\"bsRhH\":"; j += bsn.rhH;
   j += ",\"bsCold\":"; j += bsn.evCold; j += ",\"bsColdT\":"; j += bsn.coldT; j += ",\"bsLim\":"; j += bsn.evLim; j += ",\"bsSen\":"; j += bsn.evSen;
+  j += ",\"hpFlt\":"; j += hpn.evFlt; j += ",\"hpPres\":"; j += hpn.evPres; j += ",\"hpLock\":"; j += hpn.evLock; j += ",\"hpEvu\":"; j += hpn.evEvu;
+  j += ",\"hpCyc\":"; j += hpn.evCyc; j += ",\"hpCycN\":"; j += hpn.cycN; j += ",\"hpLink\":"; j += hpn.evLink;
   j += "},\"rep\":{\"on\":"; j += tg.repOn; j += ",\"at\":"; j += tg.repAt;
   j += "}}}";
   sendJson(j);
@@ -4368,6 +4581,12 @@ void handleConfigSet() {
       b2.evRh = flag("bsRh"); b2.rhMax = num("bsRhMax", 40, 99, 75); b2.rhH = num("bsRhH", 1, 48, 6);
       b2.evCold = flag("bsCold"); b2.coldT = num("bsColdT", -10, 20, 5); b2.evLim = flag("bsLim"); b2.evSen = flag("bsSen");
     }
+    HpTn h2 = hpn;   // heat pump alerts: own key "hpn"; older pages without these fields keep them
+    if (server.hasArg("hpFlt")) {
+      h2.evFlt = flag("hpFlt"); h2.evPres = flag("hpPres"); h2.evLock = flag("hpLock"); h2.evEvu = flag("hpEvu");
+      h2.evCyc = flag("hpCyc"); h2.cycN = num("hpCycN", 2, 20, 4); h2.evLink = flag("hpLink");
+    }
+    if (memcmp(&h2, &hpn, sizeof hpn)) { hpn = h2; saveHpn(); }
     bool newTok = strcmp(t.tok, tg.tok) != 0;
     tg = t;
     saveTg();

@@ -755,6 +755,11 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><td><label><input type="checkbox" id="tgEvBsCold"> Basement temperature below</label></td><td style="white-space:nowrap"><input type="number" id="tgBsColdT" step="1" min="-10" max="20"> °C</td></tr>
         <tr><td><label><input type="checkbox" id="tgEvBsLim"> Basement fan stopped by its daily limit</label></td><td></td></tr>
         <tr><td><label><input type="checkbox" id="tgEvBsSen"> Basement sensor not answering</label></td><td class="mut">for the sensor-error minutes above</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHpFlt"> Heat pump fault</label></td><td class="mut">and when it clears</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHpPres"> Heat pump pressure protection</label></td><td class="mut">low / high pressure (status 12–14)</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHpLock"> Heat pump locked</label></td><td><label class="mut"><input type="checkbox" id="tgEvHpEvu"> also the utility lock (EVU)</label></td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHpCyc"> Heat pump short-cycling: more than</label></td><td style="white-space:nowrap"><input type="number" id="tgHpCycN" min="2" max="20" style="width:48px"> starts in an hour</td></tr>
+        <tr><td><label><input type="checkbox" id="tgEvHpLink"> Heat pump manager link lost / restored</label></td><td></td></tr>
         <tr><td><label><input type="checkbox" id="tgEvHealth"> Controller health</label></td><td class="mut">free memory below 30 KB, storage over 90 % full</td></tr>
         <tr><td>Same event at most once per</td><td style="white-space:nowrap"><input type="number" id="tgRate" min="0" max="240"> min</td></tr>
       </table>
@@ -764,7 +769,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <div class="card">
       <h3>Reports</h3>
       <div class="row"><label class="switch"><input type="checkbox" id="tgRepOn"><span class="slider"></span></label> <b>Daily summary</b> at <input type="time" id="tgRepAt"></div>
-      <div class="mut">Runtime, heat kept and lost, fan electricity, plus min / average / max of RA, SA and FR (outdoor), as a small table. With the basement vent: fan time and min / average / max of the basement and outdoor humidity and temperature. Sent once a day, only to the chats with <b>Report</b> on and only when the controller time is synced. /today answers with the same figures for today so far, /week with one row per day.</div>
+      <div class="mut">Runtime, heat kept and lost, fan electricity, plus min / average / max of RA, SA and FR (outdoor), as a small table. With the basement vent: fan time and min / average / max of the basement and outdoor humidity and temperature. With the heat pump: compressor time and starts, heating / hot water time, average outdoor temperature, ≈ heat and COP. Sent once a day, only to the chats with <b>Report</b> on and only when the controller time is synced. /today answers with the same figures for today so far, /week with one row per day.</div>
       <div class="row"><button class="btn pri" onclick="saveTg()">Save</button></div>
     </div>
 
@@ -2014,6 +2019,7 @@ function fillTg(t){if(!t)return;
   ck('tgEvLink',e.link);ck('tgEvBoot',e.boot);ck('tgEvSens',e.sens);ck('tgEvWall',e.wall);ck('tgEvFrost',e.frost);ck('tgEvHot',e.hot);
   ck('tgEvByp',e.byp);ck('tgEvSpl',e.spl);ck('tgEvFilt',e.filt);ck('tgEvHealth',e.health);$('tgFiltH').value=e.filtH;$('tgSensMin').value=e.sensMin;$('tgFrostT').value=e.frostT;$('tgHotT').value=e.hotT;$('tgRate').value=e.rate;
   ck('tgEvBsRh',e.bsRh);ck('tgEvBsCold',e.bsCold);ck('tgEvBsLim',e.bsLim);ck('tgEvBsSen',e.bsSen);$('tgBsRhMax').value=e.bsRhMax;$('tgBsRhH').value=e.bsRhH;$('tgBsColdT').value=e.bsColdT;
+  ck('tgEvHpFlt',e.hpFlt);ck('tgEvHpPres',e.hpPres);ck('tgEvHpLock',e.hpLock);ck('tgEvHpEvu',e.hpEvu);ck('tgEvHpCyc',e.hpCyc);ck('tgEvHpLink',e.hpLink);$('tgHpCycN').value=e.hpCycN;
   ck('tgRepOn',t.rep.on);$('tgRepAt').value=hm(t.rep.at)}
 // Rows: the listed chats plus one empty row for typing an ID by hand (while there is room)
 function readTgChats(){const r=[];for(let i=0;$('tgId'+i);i++){const id=$('tgId'+i).value.trim(),nm=$('tgNm'+i).value.trim();
@@ -2051,7 +2057,9 @@ async function saveTg(){readTgChats();
     frost:+$('tgEvFrost').checked,frostT:$('tgFrostT').value,hot:+$('tgEvHot').checked,hotT:$('tgHotT').value,
     byp:+$('tgEvByp').checked,spl:+$('tgEvSpl').checked,filt:+$('tgEvFilt').checked,filtH:$('tgFiltH').value,health:+$('tgEvHealth').checked,rate:$('tgRate').value,
     bsRh:+$('tgEvBsRh').checked,bsRhMax:$('tgBsRhMax').value,bsRhH:$('tgBsRhH').value,bsCold:+$('tgEvBsCold').checked,bsColdT:$('tgBsColdT').value,
-    bsLim:+$('tgEvBsLim').checked,bsSen:+$('tgEvBsSen').checked,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
+    bsLim:+$('tgEvBsLim').checked,bsSen:+$('tgEvBsSen').checked,
+    hpFlt:+$('tgEvHpFlt').checked,hpPres:+$('tgEvHpPres').checked,hpLock:+$('tgEvHpLock').checked,hpEvu:+$('tgEvHpEvu').checked,
+    hpCyc:+$('tgEvHpCyc').checked,hpCycN:$('tgHpCycN').value,hpLink:+$('tgEvHpLink').checked,rep:+$('tgRepOn').checked,at:toMin($('tgRepAt').value)};
   TGCH.forEach((c,i)=>{q['id'+i]=c[0];q['nm'+i]=c[1];q['al'+i]=c[2]?1:0;q['rp'+i]=c[3]?1:0});
   if(done(await call('/api/config',q),'Telegram saved')){await loadConfig();loadTg()}}
 async function tgFiltReset(){if(!confirm('Start counting filter hours from zero?'))return;
