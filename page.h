@@ -114,6 +114,9 @@ input[type=number]{width:80px}
 .dbg-leg span{cursor:pointer;user-select:none}
 .dbg-leg span.off{opacity:.4;text-decoration:line-through}
 .errtxt{color:var(--err)}
+.api code{font-size:12px;background:#eef1f4;padding:1px 4px;border-radius:3px}
+.api td:first-child code{white-space:nowrap}
+.api table{margin-bottom:6px}
 .big.on{color:var(--acc)}
 .stobar{height:10px;background:#eef1f4;border-radius:5px;overflow:hidden;display:flex;margin:6px 0 8px}
 .stobar>div{height:100%}
@@ -900,6 +903,70 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       </table>
       <div class="mut" style="margin-top:6px">Leave 12V unconnected. If there is no reply, swap A/B.</div>
     </div>
+  </div>
+
+  <div class="card api" style="margin-top:12px">
+    <h3>Web API <span class="reg">http://192.168.1.200</span></h3>
+    <div class="note" style="margin-top:0">This page uses the same API, so everything here can also be done from a script, <code>curl</code> or Postman
+      (desktop app, or the web app with the Postman Desktop Agent: the controller is only reachable on the home network).
+      Replies are JSON. POST parameters go in the query string or as a form (<code>application/x-www-form-urlencoded</code>), not as JSON.
+      An error reply is <code>{"ok":false,"err":"…"}</code>.</div>
+    <div class="note warn">There is no login: anyone on the home network can call it. Do not forward the controller's port to the internet.
+      Requests marked <span class="flag warn">writes</span> switch or change the HRV, the heat pump or a relay for real, like the buttons on the page, and are logged.</div>
+    <pre class="mut" style="margin:8px 0">curl http://192.168.1.200/api/state
+curl -X POST "http://192.168.1.200/api/speed?s=5&amp;e=5"
+curl -X POST http://192.168.1.200/api/raw -d slave=3 -d op=r3 -d reg=27 -d cnt=1</pre>
+    <details open><summary><b>HRV</b></summary><table>
+      <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td><code>GET /api/state</code></td><td></td><td>Everything live: link, registers <code>r</code> (R0–R22, null = not read), power and heat recovery, desired state, rules, timer, ByPass cond, Boost / Away, and <code>wpm</code> for the heat pump pill</td></tr>
+      <tr><td><code>POST /api/power</code> <span class="flag warn">writes</span></td><td><code>on</code> 1 / 0</td><td>Switch the unit on / off (ends Boost / Away)</td></tr>
+      <tr><td><code>POST /api/speed</code> <span class="flag warn">writes</span></td><td><code>s</code>, <code>e</code> 0–10</td><td>Supply and exhaust fan speed</td></tr>
+      <tr><td><code>POST /api/preset</code> <span class="flag warn">writes</span></td><td><code>m</code> boost | away | stop</td><td>Boost (for the set minutes), Away (until stopped), stop and go back</td></tr>
+      <tr><td><code>POST /api/write</code> <span class="flag warn">writes</span></td><td><code>r2</code> … <code>r7</code> = value</td><td>HRV settings registers (bypass, defrost, CO₂ setpoint), each read back</td></tr>
+      <tr><td><code>POST /api/addr</code> <span class="flag warn">writes</span></td><td><code>v</code> 1–16</td><td>Change the unit's Modbus address</td></tr>
+      <tr><td><code>GET /api/history</code></td><td><code>range</code> 24h | 7d | 30d | 12m</td><td>Temperatures and energy for the Energy tab</td></tr>
+      <tr><td><code>GET /api/csv</code></td><td><code>range</code> as above</td><td>The same temperatures as a CSV file</td></tr>
+      <tr><td><code>POST /api/history/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the HRV history</td></tr>
+      <tr><td><code>POST /api/filter/reset</code></td><td></td><td>Filter replaced: count the running hours from zero</td></tr>
+    </table></details>
+    <details><summary><b>Heat pump (WPM)</b></summary><table>
+      <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td><code>GET /api/wpm</code></td><td></td><td>Link, status, fault, temperatures <code>t</code>, outputs <code>o</code> / inputs <code>i</code> (1 / 0 / null), run hours, today's totals, control values <code>ctl</code>, settings, and every register / coil read (<code>r</code> / <code>c</code>)</td></tr>
+      <tr><td><code>GET /api/wpm/hist</code></td><td><code>range</code> today | yday | week | month</td><td>Charts, statistics per day, faults and locks</td></tr>
+      <tr><td><code>POST /api/wpm/set</code> <span class="flag warn">writes</span></td><td>any of <code>mode</code> 0 summer · 1 auto · 2 vacation · 3 party · 4 2nd heat generator, <code>vac</code> days, <code>party</code> hours,
+        <code>shift</code> −19…19, <code>end</code>, <code>fix</code>, <code>hyst</code>, <code>dhwT</code>, <code>dhwH</code></td><td>Write settings to the WPM (range checked, read back); the reply lists each one in <code>res</code></td></tr>
+      <tr><td><code>POST /api/wpm/dhw</code> <span class="flag warn">writes</span></td><td><code>stop</code> 1 / 0</td><td>Stop hot water (block all day) / resume (saved block written back)</td></tr>
+      <tr><td><code>POST /api/wpm/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the heat pump history</td></tr>
+    </table></details>
+    <details><summary><b>Basement vent</b></summary><table>
+      <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td><code>GET /api/bs</code></td><td></td><td>State, fan relay, both sensors (T, RH, AH, dew point), settings</td></tr>
+      <tr><td><code>POST /api/bs/mode</code> <span class="flag warn">writes</span></td><td><code>m</code> auto | off | run, <code>min</code> (run)</td><td>Fan mode; run = on for <code>min</code> minutes, then Auto</td></tr>
+      <tr><td><code>GET /api/bs/hist</code></td><td><code>range</code> today | yday | week | month | year</td><td>Humidity, temperature and fan history</td></tr>
+      <tr><td><code>POST /api/bs/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the basement history</td></tr>
+    </table></details>
+    <details><summary><b>Split ACs (IR)</b></summary><table>
+      <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td><code>GET /api/split</code></td><td></td><td>All ACs: relay, IR kind, last sent state, commands, off timer, compressor feedback</td></tr>
+      <tr><td><code>POST /api/split/send</code> <span class="flag warn">writes</span></td><td><code>id</code>; protocol: <code>on</code>, <code>mode</code> 0–4, <code>temp</code> 16–30, <code>fan</code> 0–5, <code>swing</code>; recorded: <code>cmd</code></td><td>Send IR to an AC</td></tr>
+      <tr><td><code>POST /api/split/offtimer</code></td><td><code>id</code>, <code>min</code> (0 cancels) or <code>at</code> minutes since midnight</td><td>Off timer</td></tr>
+      <tr><td><code>POST /api/split/cfg</code></td><td><code>id</code> (−1 = new), <code>name</code>, <code>relay</code>, <code>offCmd</code>, <code>fb</code></td><td>Add or change an AC</td></tr>
+      <tr><td><code>POST /api/split/del</code> · <code>/copy</code> · <code>/cmddel</code></td><td><code>id</code>; <code>from</code>; <code>cmd</code></td><td>Delete an AC · copy the IR setup of another AC · delete a recorded command</td></tr>
+      <tr><td><code>GET|POST /api/ir/scan</code> · <code>POST /api/ir/stop</code></td><td></td><td>Scan state / start a 15 s scan of a remote / stop it</td></tr>
+      <tr><td><code>POST /api/ir/use</code> · <code>/api/ir/learn</code></td><td><code>id</code>; learn: <code>name</code></td><td>Use the scanned protocol for an AC / save the scanned signal as a command</td></tr>
+    </table></details>
+    <details><summary><b>Settings, Telegram, Debug, storage</b></summary><table>
+      <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td><code>GET /api/config</code></td><td></td><td>All settings, grouped like the sections below (the Telegram token is masked)</td></tr>
+      <tr><td><code>POST /api/config</code></td><td><code>section</code> link | rst | rules | tmr | en | ac | pr | tg | dbg | bs | wpm, plus its fields</td><td>Save one section, with the same fields the Save button of that tab sends. <code>bs</code> and <code>wpm</code> take only the fields given</td></tr>
+      <tr><td><code>POST /api/raw</code> <span class="flag warn">writes</span> with w…</td><td><code>slave</code> (default the HRV), <code>op</code> r1 | r2 | r3 | r4 | w5 | w6 | w16, <code>reg</code>, <code>cnt</code> / <code>val</code> / <code>vals</code>=a,b,c</td><td>Raw Modbus: read coils / inputs / registers, write a coil / register(s); returns the bytes sent and received</td></tr>
+      <tr><td><code>GET /api/log</code></td><td></td><td>The last 60 log lines</td></tr>
+      <tr><td><code>GET /api/tg</code> · <code>POST /api/tg/test</code></td><td></td><td>Telegram bot state / send a test message</td></tr>
+      <tr><td><code>GET /api/dbg</code> · <code>/api/dbg/hist</code></td><td>hist: <code>range</code> today | yday | week | month</td><td>Debug inputs (X1–X8, NTCs) live / history</td></tr>
+      <tr><td><code>POST /api/dbg/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the debug history</td></tr>
+      <tr><td><code>GET /api/storage</code></td><td></td><td>Flash use per file system and history folder</td></tr>
+      <tr><td><code>GET /relays</code> · <code>/relay</code> <span class="flag warn">writes</span></td><td><code>ch</code> 0–7, <code>state</code> 1 / 0</td><td>Plain HTML page for the 8 board relays (relays used by ByPass cond, the basement vent or an AC are locked)</td></tr>
+    </table></details>
   </div>
 </section>
 </main>
