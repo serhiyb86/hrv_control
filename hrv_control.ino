@@ -4238,7 +4238,13 @@ void handleState() {
   j += "},\"pr\":{\"m\":"; j += prs.m; j += ",\"s\":"; j += prs.m == 1 ? pr.bs : pr.as; j += ",\"e\":"; j += prs.m == 1 ? pr.be : pr.ae;
   j += ",\"left\":"; j += prs.m == 1 ? (long)prLeft() : -1L;
   j += ",\"prev\":{\"on\":"; j += prs.pOn; j += ",\"s\":"; j += prs.pS; j += ",\"e\":"; j += prs.pE;
-  j += "}}}";
+  j += "}}";
+  // heat pump manager, for the header pill: on, link, s since the last answer, status (+ text), fault, compressor
+  j += ",\"wpm\":{\"on\":"; j += wpm.on; j += ",\"ok\":"; j += wpmLink ? "true" : "false";
+  j += ",\"ago\":"; j += wpmOkMs ? (long)((millis() - wpmOkMs) / 1000) : -1L;
+  j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"st\":"; { int v = wpmReg(14); if (v < 0) j += "null"; else j += v; }
+  j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += "\",\"flt\":"; j += max(0, wpmReg(13)); j += ",\"comp\":"; j += wpmCompOn() ? 1 : 0;
+  j += "}}";
   sendJson(j);
 }
 
@@ -5597,7 +5603,7 @@ void handleRelays() {
   for (int ch = 0; ch < 8; ch++) {
     page += "<p>Relay " + String(ch + 1) + " — <b>" + (relayState[ch] ? "ON" : "OFF") + "</b> &nbsp; ";
     int s = splOfRelay(ch);
-    if (ch == AC_RELAY && ac.on) page += "<i>controlled by ByPass cond (Automation tab)</i></p>";
+    if (ch == AC_RELAY && ac.on) page += "<i>controlled by ByPass cond (HRV Automation tab)</i></p>";
     else if (ch == BS_RELAY && bs.on) page += "<i>controlled by Basement vent (Basement tab)</i></p>";
     else if (s >= 0) page += "<i>IR for split AC " + String(spl[s].name) + " (Split ACs tab)</i></p>";
     else page += "<a href='/relay?ch=" + String(ch) + "&state=1'>ON</a> &nbsp; "
@@ -5613,7 +5619,7 @@ void handleRelay() {
     server.send(400, "text/plain", "Invalid relay channel or state");
     return;
   }
-  if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by ByPass cond. Disable ByPass cond in Automation first."); return; }
+  if (ch == AC_RELAY && ac.on) { server.send(409, "text/plain", "Relay 1 is controlled by ByPass cond. Disable ByPass cond in HRV Automation first."); return; }
   if (ch == BS_RELAY && bs.on) { server.send(409, "text/plain", "Relay 8 is controlled by Basement vent. Disable it on the Basement tab first."); return; }
   if (splOfRelay(ch) >= 0) { server.send(409, "text/plain", "This relay carries the IR signal of a split AC. Change it on the Split ACs tab."); return; }
   setRelay(ch, state == 1);

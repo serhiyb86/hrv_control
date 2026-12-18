@@ -19,6 +19,7 @@ header .sub{font-size:12px;color:#9fb0bf}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:3px 9px;border-radius:20px;background:#24313d}
 .dot{width:8px;height:8px;border-radius:50%;background:#3ad07f}
 .dot.bad{background:#e74c3c}
+.dot.warn{background:#f0b429}
 header .sp{flex:1}
 header a{color:#cfe;font-size:13px}
 nav{display:flex;gap:2px;background:#fff;border-bottom:1px solid var(--line);padding:0 10px;overflow-x:auto}
@@ -140,6 +141,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <div><h1>CH-HRV3.5KDC — Ventilation</h1><div class="sub" id="hdrSub">HKL-EA8 · Modbus RTU</div></div>
   <span class="pill"><span class="dot bad" id="linkDot"></span><span id="linkTxt">connecting…</span></span>
   <span class="pill" id="hdrState">—</span>
+  <span class="pill" id="hpPill" style="display:none;cursor:pointer" title="Heat pump manager (WPM) · opens the Heat pump tab" onclick="show('hp')"><span class="dot bad" id="hpDot"></span><span id="hpPillTxt"></span></span>
   <span class="pill" id="hdrTime">—</span>
   <span class="sp"></span>
   <a href="#" onclick="show('manual');return false">Manual</a>
@@ -147,9 +149,9 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 </header>
 
 <nav id="nav">
-  <button data-t="dash" class="on">Dashboard</button>
-  <button data-t="settings">Unit settings</button>
-  <button data-t="auto">Automation</button>
+  <button data-t="dash" class="on">HRV Dashboard</button>
+  <button data-t="settings">HRV settings</button>
+  <button data-t="auto">HRV Automation</button>
   <button data-t="splits">Split ACs</button>
   <button data-t="bsmt">Basement</button>
   <button data-t="energy">Energy</button>
@@ -183,7 +185,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <h3>ByPass cond <span class="reg">relay 1 · R18 B1</span></h3>
       <div class="row" style="justify-content:space-between;margin-top:0">
         <div class="big" id="acBig" style="font-size:24px">--</div>
-        <label class="row" style="margin:0;cursor:pointer" title="Turn ByPass cond on or off. The other settings are in Automation.">
+        <label class="row" style="margin:0;cursor:pointer" title="Turn ByPass cond on or off. The other settings are in HRV Automation.">
           <span class="mut" id="acDashLbl">Off</span>
           <span class="switch"><input type="checkbox" id="acDashOn" onchange="acToggle(this)"><span class="slider"></span></span></label>
       </div>
@@ -373,7 +375,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <div class="card">
       <h3>Bypass preview</h3>
       <div id="bpPreview"></div>
-      <div class="bypass-vis">Bypass opens when X ≤ FR (outdoor) &lt; X + Y (manual p.19). Not used when SW4-2 is ON (bypass by dry contact, see ByPass cond in Automation).</div>
+      <div class="bypass-vis">Bypass opens when X ≤ FR (outdoor) &lt; X + Y (manual p.19). Not used when SW4-2 is ON (bypass by dry contact, see ByPass cond in HRV Automation).</div>
     </div>
     <div class="card">
       <h3>Restricted <span class="reg">R8 / R21</span></h3>
@@ -403,7 +405,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
     <div class="card">
       <h3>Boost and Away</h3>
-      <div class="mut">Started from the Dashboard or the Telegram bot. Both remember the state before (on/off and speeds) and go back to it when they end.</div>
+      <div class="mut">Started from the HRV Dashboard or the Telegram bot. Both remember the state before (on/off and speeds) and go back to it when they end.</div>
       <table style="margin-top:8px">
         <tr><td><b>🚀 Boost</b> speed</td><td style="white-space:nowrap">S <input type="number" id="prBs" min="1" max="10" style="width:52px"> / E <input type="number" id="prBe" min="1" max="10" style="width:52px"></td></tr>
         <tr><td>for</td><td><input type="number" id="prBm" min="5" max="240" step="5"> min, then back</td></tr>
@@ -512,7 +514,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         lost = 0.335 × supply airflow × (RA − SA)<br>
         kept + lost is what heating the outdoor air (FR) to room temperature would take without the HRV.
         Counted only while heating (FR below RA), not during defrost (R18 B3) or with the bypass open (R18 B1).
-        Free cooling while the bypass is open is shown live on the Dashboard; it is not stored in the history.
+        Free cooling while the bypass is open is shown live on the HRV Dashboard; it is not stored in the history.
         Only sensible heat; moisture recovery is not counted, so real savings are a bit higher.</div>
     </div>
     <div class="card">
@@ -779,7 +781,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
         <tr><th>Command</th><th>What it does</th></tr>
         <tr><td><code>/start</code> · <code>/menu</code></td><td>Main menu: Status · Boost · Away · ByPass cond · Split ACs · Today · Week. Tapping a button opens that screen in the same message, with « Back to return</td></tr>
         <tr><td><code>/status</code></td><td>Unit on/off, fan speeds, RA / SA / OA / FR, active rule, timer and next switch, ByPass cond, split ACs, link. Buttons below the message: On · Off · Supply − / + · Exhaust − / + · Boost · Away (or Stop) · ByPass cond · Split ACs · Refresh</td></tr>
-        <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the Dashboard</td></tr>
+        <tr><td><code>/on</code> · <code>/off</code></td><td>Switch the unit, same as the power button on the HRV Dashboard</td></tr>
         <tr><td><code>/speed 5</code> · <code>/speed 5 4</code></td><td>Fan speed, supply [exhaust], levels 0–10</td></tr>
         <tr><td><code>/bypass</code></td><td>ByPass cond: state and reason, desired temperature, delta, hysteresis, hold time and allowed hours. Buttons: Enable / Disable · Desired − / + · Delta − / + · Hysteresis − / + · Hold − / + · Allowed hours (pick from / to or any time)</td></tr>
         <tr><td><code>/split</code></td><td>List of split ACs with their state; tap one to open its remote:<br>
@@ -983,12 +985,17 @@ $('nav').onclick=e=>{if(e.target.dataset.t)show(e.target.dataset.t)};
 async function poll(){
   const j=await get('/api/state');
   if(j&&j.r){S=j;R=j.r;renderAll()}
-  else{$('linkDot').className='dot bad';$('linkTxt').textContent='controller not reachable'}
+  else{$('linkDot').className='dot bad';$('linkTxt').textContent='controller not reachable';$('hpPill').style.display='none'}
   setTimeout(poll,2000)}
 function renderAll(){
   const L=S.link;
   $('linkDot').className='dot'+(L.ok?'':' bad');
-  $('linkTxt').textContent=L.ok?`Link OK · polled ${L.ago<=1?'just now':L.ago+' s ago'}`:`No link · ${L.err}`;
+  $('linkTxt').textContent=L.ok?`HRV link OK · polled ${L.ago<=1?'just now':L.ago+' s ago'}`:`HRV no link · ${L.err}`;
+  // heat pump manager: shown while it is read; amber dot with a fault, red without a link
+  const W=S.wpm||{};$('hpPill').style.display=W.on?'':'none';
+  if(W.on){$('hpDot').className='dot'+(!W.ok?' bad':W.flt?' warn':'');
+    $('hpPillTxt').textContent=!W.ok?`Heat pump no link · ${W.err}`:
+      `Heat pump${W.flt?' ⚠ fault '+W.flt:''} · ${W.stn||'—'}${W.comp?' · 🌀':''} · ${W.ago<=1?'just now':W.ago+' s ago'}`}
   $('hdrSub').textContent=`HKL-EA8 · Modbus RTU addr ${L.addr} · ${L.baud} ${L.fmt}`;
   $('hdrState').textContent=R[9]==null?'Unit —':`Unit ${unitOn()?'ON':'OFF'} · S${lvl(R[10])} / E${lvl(R[11])}`;
   $('hdrTime').textContent=S.tv?new Date(S.t*1000).toLocaleString('en-GB',{weekday:'short',hour:'2-digit',minute:'2-digit'}):'time not synced';
