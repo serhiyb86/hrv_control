@@ -843,7 +843,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <div class="mut" style="margin-top:6px">Leave the password empty to keep the stored one (at least 6 characters). Applies to every page and <code>/api</code> call, also <code>/relays</code>.
         HTTP digest login: the password itself is never sent, but the pages are not encrypted. Use it behind a VPN or a tunnel, not with a plain port forward.
         After 10 wrong logins within 2 minutes the controller refuses logins for 2 minutes.
-        Forgot the password? Send <code>/weblogin off</code> to the Telegram bot.</div>
+        Forgot the password? Any of these turns the login off: <code>/weblogin off</code> to the Telegram bot, <code>weblogin off</code> in the USB serial monitor (115200 baud), or hold the BOOT button for 10 s while the controller runs (not at power-up).</div>
       <div class="row"><button class="btn pri" onclick="saveAuth()">Save</button></div>
     </div>
   </div>
@@ -1408,7 +1408,7 @@ function fillAuth(a){$('auOn').checked=!!a.on;$('auUser').value=a.user;$('auPass
 async function saveAuth(){const on=$('auOn').checked,u=$('auUser').value.trim(),p=$('auPass').value;
   if(p!=$('auPass2').value){toast('The passwords differ');return}
   if(on&&!p&&!CFG.auth.set){toast('Enter a password');return}
-  if(on&&!confirm('Turn the web login on? The browser will ask for the user name and password. Forgot it? /weblogin off in the Telegram bot.'))return;
+  if(on&&!confirm('Turn the web login on? The browser will ask for the user name and password. Forgot it? /weblogin off in the Telegram bot, weblogin off over USB serial, or BOOT held 10 s.'))return;
   if(done(await call('/api/config',{section:'auth',on:on?1:0,user:u,pass:p}),on?'Web login on':'Web login saved'))loadConfig()}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
