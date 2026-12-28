@@ -199,6 +199,9 @@ struct FiltCnt { uint32_t magic; uint32_t runMin, resetT; };   // resetT = time 
 // so a Boost interrupted by a restart still goes back.
 const uint32_t PR_MAGIC = 0x50523031;    // "PR01"
 struct PrCfg { uint32_t magic; uint8_t bs, be, bm, as, ae; };   // boost speeds and minutes, away speeds
+// Web login (HTTP digest), NVS key "auth". The password is kept in clear because digest needs it; it never leaves the controller.
+const uint32_t AUTH_MAGIC = 0x41555431;   // "AUT1"
+struct AuthCfg { uint32_t magic; uint8_t on; char user[24]; char pass[32]; };
 const uint32_t PRS_MAGIC = 0x50525331;   // "PRS1"
 struct PrRun { uint32_t magic; uint8_t m, pOn, pS, pE; uint32_t endT; };   // m 0 none, 1 boost, 2 away; endT 0 = unknown
 enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_BSRH, TN_BSCOLD, TN_BSLIM, TN_BSSEN,
@@ -350,6 +353,11 @@ typedef std::function<void(const uint8_t *)> RecCb;
 // ============================================================ globals
 WebServer server(80);
 Preferences prefs;
+AuthCfg auth;
+uint32_t authFailMs[10];        // times of the last wrong logins (ring)
+uint8_t authFailN = 0;
+uint32_t authLockMs = 0;        // logins refused until then (0 = not locked)
+const char AUTH_REALM[] = "HRV controller";
 Config cfg;
 Desired des = {0, 0, 5, 5};
 bool desDirty = false; uint32_t desDirtyMs = 0;
@@ -664,6 +672,10 @@ void loadConfig() {
   if (filt.magic != FILT_MAGIC) filt = {FILT_MAGIC, 0, 0};
   if (prefs.getBytesLength("pr") == sizeof pr) prefs.getBytes("pr", &pr, sizeof pr);
   if (pr.magic != PR_MAGIC) pr = {PR_MAGIC, 10, 10, 30, 2, 2};
+  if (prefs.getBytesLength("auth") == sizeof auth) prefs.getBytes("auth", &auth, sizeof auth);
+  if (auth.magic != AUTH_MAGIC) { memset(&auth, 0, sizeof auth); auth.magic = AUTH_MAGIC; strlcpy(auth.user, "admin", sizeof auth.user); }
+  auth.user[sizeof auth.user - 1] = 0; auth.pass[sizeof auth.pass - 1] = 0;
+  if (!auth.pass[0]) auth.on = 0;
   if (prefs.getBytesLength("prs") == sizeof prs) prefs.getBytes("prs", &prs, sizeof prs);
   if (prs.magic != PRS_MAGIC || prs.m > 2) prs = {PRS_MAGIC, 0, 0, 5, 5, 0};
   // Boost running at the restart: wait up to 5 min for NTP to know the end; without a stored end, go back at once
@@ -746,6 +758,7 @@ void saveTn() { prefs.putBytes("tn", &tn, sizeof tn); }
 void saveTgl() { prefs.putBytes("tglang", &tgl, sizeof tgl); }
 void saveFilt() { prefs.putBytes("filt", &filt, sizeof filt); }
 void savePr() { prefs.putBytes("pr", &pr, sizeof pr); }
+void saveAuth() { prefs.putBytes("auth", &auth, sizeof auth); }
 void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
@@ -2076,7 +2089,8 @@ const char TG_HELP[] =
   "/basement — basement vent: humidity, fan Auto / Off / Run\n"
   "/heatpump — heat pump: state, mode, hot water stop, heating curve shift\n"
   "/today, /week — energy reports\n"
-  "/lang — Українська / English\n\n"
+  "/lang — Українська / English\n"
+  "/weblogin — web login state; /weblogin off turns it off\n\n"
   "Adding ACs, the IR scan and recording commands are on the Split ACs tab of the web UI.";
 const char TG_HELP_UK[] =
   "Команди (також у кнопці Menu):\n"
@@ -2090,7 +2104,8 @@ const char TG_HELP_UK[] =
   "/basement — вентиляція підвалу: вологість, вентилятор Авто / Вимк / Запуск\n"
   "/heatpump — тепловий насос: стан, режим, зупинка гарячої води, зсув кривої опалення\n"
   "/today, /week — звіти по енергії (англійською)\n"
-  "/lang — English / Українська\n\n"
+  "/lang — English / Українська\n"
+  "/weblogin — стан входу у веб-інтерфейс; /weblogin off вимикає його\n\n"
   "Додати кондиціонер, сканувати пульт і записати команди можна на вкладці Split ACs веб-інтерфейсу.";
 
 void tgPendInit(int k, int i) {
@@ -2430,6 +2445,15 @@ void tgCommand(int k, const String &text) {   // k = index of the allowed chat
   else if (cmd == "/today") tgShow(k, chat, 0, "td", "");
   else if (cmd == "/week") tgShow(k, chat, 0, "wk", "");
   else if (cmd == "/help") tgShow(k, chat, 0, "help", "");
+  else if (cmd == "/weblogin") {   // also the way back in after a forgotten password
+    arg.toLowerCase();
+    if (arg == "off" && auth.on) { auth.on = 0; saveAuth(); addLog("%s: web login disabled", src.c_str()); }
+    String t = auth.on ? L("🔐 Web login is on (user ", "🔐 Вхід у веб-інтерфейс увімкнено (користувач ") + String(auth.user) +
+                         L("). /weblogin off turns it off.", "). /weblogin off вимикає його.")
+                       : L("🔓 Web login is off. Turn it on on the Advanced / Modbus tab of the web UI.",
+                           "🔓 Вхід у веб-інтерфейс вимкнено. Увімкнути можна на вкладці Advanced / Modbus веб-інтерфейсу.");
+    tgShow(k, chat, 0, "m", t);
+  }
   else tgShow(k, chat, 0, "m", L("Use the buttons below or the Menu button.", "Користуйтеся кнопками нижче або кнопкою Menu."));
 }
 
@@ -4380,6 +4404,31 @@ void handleRaw() {
 }
 
 // ============================================================ web: config
+// Web login: digest only (a Basic login would carry the password in clear, so it is refused).
+// 10 wrong logins within 2 min lock logins for 2 min. A stale nonce also counts once, which stays far below that.
+bool authCheck(WebServer &s, Middleware::Callback next) {
+  if (!auth.on || !auth.pass[0]) return next();
+  uint32_t now = millis();
+  if (authLockMs && now - authLockMs < 120000UL) { s.send(429, "text/plain", "Too many wrong logins, try again in 2 minutes"); return true; }
+  authLockMs = 0;
+  bool ok = s.authenticate([](HTTPAuthMethod mode, String user, String params[]) -> String * {
+    (void)params;
+    return mode == DIGEST_AUTH && user.equalsConstantTime(auth.user) ? new String(auth.pass) : nullptr;
+  });
+  if (ok) return next();
+  if (s.hasHeader("Authorization")) {
+    uint32_t oldest = authFailMs[authFailN];
+    authFailMs[authFailN] = now; authFailN = (authFailN + 1) % 10;
+    if (oldest && now - oldest < 120000UL) {
+      authLockMs = now ? now : 1;
+      memset(authFailMs, 0, sizeof authFailMs);
+      addLog("Web: 10 wrong logins within 2 min (last from %s), logins locked for 2 min", s.client().remoteIP().toString().c_str());
+    }
+  }
+  s.requestAuthentication(DIGEST_AUTH, AUTH_REALM, "Login required");
+  return true;
+}
+
 void handleConfigGet() {
   String j; j.reserve(2500);
   j += "{\"link\":{\"addr\":"; j += cfg.addr; j += ",\"baud\":"; j += cfg.baud; j += ",\"fmt\":"; j += cfg.fmt;
@@ -4416,6 +4465,8 @@ void handleConfigGet() {
   j += ",\"from\":"; j += ac.from; j += ",\"to\":"; j += ac.to;
   j += "},\"pr\":{\"bs\":"; j += pr.bs; j += ",\"be\":"; j += pr.be; j += ",\"bm\":"; j += pr.bm;
   j += ",\"as\":"; j += pr.as; j += ",\"ae\":"; j += pr.ae;
+  j += "},\"auth\":{\"on\":"; j += auth.on; j += ",\"user\":\""; j += jsonEsc(auth.user);
+  j += "\",\"set\":"; j += auth.pass[0] ? 1 : 0;
   j += "},\"tg\":{\"on\":"; j += tg.on; j += ",\"tok\":\""; j += jsonEsc(tgMasked()); j += "\",\"poll\":"; j += tg.poll;
   j += ",\"chats\":[";
   bool first = true;
@@ -4524,6 +4575,20 @@ void handleConfigSet() {
     a.from = num("from", 0, 1439, 1320); a.to = num("to", 0, 1439, 480);
     String e = acApply(a, "Web");
     if (e.length()) { sendErr(e); return; }
+    sendOk();
+    return;
+  } else if (sec == "auth") {   // own key, not in cfg
+    String u = server.arg("user"), p = server.arg("pass");
+    u.trim();
+    bool on = server.arg("on").toInt() != 0;
+    if (!u.length() || u.length() >= sizeof auth.user || u.indexOf('"') >= 0 || u.indexOf(':') >= 0) { sendErr("user name: 1–23 characters, no \" or :"); return; }
+    if (p.length() && (p.length() < 6 || p.length() >= sizeof auth.pass)) { sendErr("password: 6–31 characters"); return; }
+    if (on && !p.length() && !auth.pass[0]) { sendErr("enter a password"); return; }
+    auth.on = on;
+    strlcpy(auth.user, u.c_str(), sizeof auth.user);
+    if (p.length()) strlcpy(auth.pass, p.c_str(), sizeof auth.pass);
+    saveAuth();
+    addLog("Web: login %s (user %s%s)", on ? "enabled" : "disabled", auth.user, p.length() ? ", new password" : "");
     sendOk();
     return;
   } else if (sec == "pr") {   // own key, not in cfg
@@ -5667,6 +5732,7 @@ void setup() {
   ETH.config(local_IP, gateway, subnet, dns1, dns2);
   configTzTime(TZ_INFO, NTP1, NTP2, NTP3);
 
+  server.addMiddleware(authCheck);   // web login, before every route (also /relays and not-found)
   server.on("/", HTTP_GET, handleRoot);
   server.on("/favicon.ico", HTTP_GET, [] { server.send(204); });  // the pages carry an inline SVG icon
   server.on("/relays", HTTP_GET, handleRelays);

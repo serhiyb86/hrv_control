@@ -832,6 +832,20 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       <div class="mut">FC16 takes comma-separated values starting at Reg. Writes ask for confirmation.</div>
       <div class="mut" id="rawOut" style="font-family:monospace;margin-top:8px;white-space:pre-wrap"></div>
     </div>
+    <div class="card">
+      <h3>Web login <span class="flag" id="auFlag" style="text-transform:none;letter-spacing:0">—</span></h3>
+      <div class="row"><label class="switch"><input type="checkbox" id="auOn"><span class="slider"></span></label> <b>Ask for a user name and password</b></div>
+      <table style="margin-top:8px">
+        <tr><td>User name</td><td><input type="text" id="auUser" maxlength="23" autocomplete="off" style="width:150px"></td></tr>
+        <tr><td>New password</td><td><input type="password" id="auPass" maxlength="31" autocomplete="new-password" style="width:150px"></td></tr>
+        <tr><td>Repeat</td><td><input type="password" id="auPass2" maxlength="31" autocomplete="new-password" style="width:150px"></td></tr>
+      </table>
+      <div class="mut" style="margin-top:6px">Leave the password empty to keep the stored one (at least 6 characters). Applies to every page and <code>/api</code> call, also <code>/relays</code>.
+        HTTP digest login: the password itself is never sent, but the pages are not encrypted. Use it behind a VPN or a tunnel, not with a plain port forward.
+        After 10 wrong logins within 2 minutes the controller refuses logins for 2 minutes.
+        Forgot the password? Send <code>/weblogin off</code> to the Telegram bot.</div>
+      <div class="row"><button class="btn pri" onclick="saveAuth()">Save</button></div>
+    </div>
   </div>
   <div class="card" style="margin-top:12px">
     <h3>All registers (live) <span class="mut" style="text-transform:none;letter-spacing:0">refreshed every 2 s · read-only; use “Load to raw access” to read or write one register</span></h3>
@@ -911,7 +925,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       (desktop app, or the web app with the Postman Desktop Agent: the controller is only reachable on the home network).
       Replies are JSON. POST parameters go in the query string or as a form (<code>application/x-www-form-urlencoded</code>), not as JSON.
       An error reply is <code>{"ok":false,"err":"…"}</code>.</div>
-    <div class="note warn">There is no login: anyone on the home network can call it. Do not forward the controller's port to the internet.
+    <div class="note warn">Without the web login (Advanced / Modbus tab) anyone on the home network can call it. With it, send the user name and password as HTTP digest (<code>curl --digest -u user:pass …</code>). Even with the login, do not forward the controller's port to the internet; use a VPN or a tunnel.
       Requests marked <span class="flag warn">writes</span> switch or change the HRV, the heat pump or a relay for real, like the buttons on the page, and are logged.</div>
     <pre class="mut" style="margin:8px 0">curl http://192.168.1.200/api/state
 curl -X POST "http://192.168.1.200/api/speed?s=5&amp;e=5"
@@ -957,8 +971,8 @@ curl -X POST http://192.168.1.200/api/raw -d slave=3 -d op=r3 -d reg=27 -d cnt=1
     </table></details>
     <details><summary><b>Settings, Telegram, Debug, storage</b></summary><table>
       <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
-      <tr><td><code>GET /api/config</code></td><td></td><td>All settings, grouped like the sections below (the Telegram token is masked)</td></tr>
-      <tr><td><code>POST /api/config</code></td><td><code>section</code> link | rst | rules | tmr | en | ac | pr | tg | dbg | bs | wpm, plus its fields</td><td>Save one section, with the same fields the Save button of that tab sends. <code>bs</code> and <code>wpm</code> take only the fields given</td></tr>
+      <tr><td><code>GET /api/config</code></td><td></td><td>All settings, grouped like the sections below (the Telegram token is masked, the web password is never sent)</td></tr>
+      <tr><td><code>POST /api/config</code></td><td><code>section</code> link | rst | rules | tmr | en | ac | pr | tg | dbg | bs | wpm | auth, plus its fields</td><td>Save one section, with the same fields the Save button of that tab sends. <code>bs</code> and <code>wpm</code> take only the fields given. <code>auth</code>: <code>on</code>, <code>user</code>, <code>pass</code> (empty = keep); GET returns only <code>on</code>, <code>user</code> and <code>set</code></td></tr>
       <tr><td><code>POST /api/raw</code> <span class="flag warn">writes</span> with w…</td><td><code>slave</code> (default the HRV), <code>op</code> r1 | r2 | r3 | r4 | w5 | w6 | w16, <code>reg</code>, <code>cnt</code> / <code>val</code> / <code>vals</code>=a,b,c</td><td>Raw Modbus: read coils / inputs / registers, write a coil / register(s); returns the bytes sent and received</td></tr>
       <tr><td><code>GET /api/log</code></td><td></td><td>The last 60 log lines</td></tr>
       <tr><td><code>GET /api/tg</code> · <code>POST /api/tg/test</code></td><td></td><td>Telegram bot state / send a test message</td></tr>
@@ -1388,7 +1402,14 @@ async function loadConfig(){
   $('evHeatP').value=c.en.hp;$('evElP').value=c.en.ep;renderFlowTbl(c.en.flow,c.en.fanw);
   const a=c.ac;$('acOn').checked=!!a.on;$('acTgtIn').value=a.tgt;$('acD').value=a.d;$('acHyst').value=a.hyst;$('acHold').value=a.hold;
   $('acHrs').checked=!!a.hrs;$('acFrom').value=hm(a.from);$('acTo').value=hm(a.to);acHrsUi();fillTg(c.tg);loadSplits();
-  $('prBs').value=c.pr.bs;$('prBe').value=c.pr.be;$('prBm').value=c.pr.bm;$('prAs').value=c.pr.as;$('prAe').value=c.pr.ae}
+  $('prBs').value=c.pr.bs;$('prBe').value=c.pr.be;$('prBm').value=c.pr.bm;$('prAs').value=c.pr.as;$('prAe').value=c.pr.ae;fillAuth(c.auth)}
+function fillAuth(a){$('auOn').checked=!!a.on;$('auUser').value=a.user;$('auPass').value=$('auPass2').value='';
+  $('auPass').placeholder=a.set?'unchanged':'';const f=$('auFlag');f.textContent=a.on?'on · '+a.user:a.set?'off':'not set';f.className='flag'+(a.on?' on':'')}
+async function saveAuth(){const on=$('auOn').checked,u=$('auUser').value.trim(),p=$('auPass').value;
+  if(p!=$('auPass2').value){toast('The passwords differ');return}
+  if(on&&!p&&!CFG.auth.set){toast('Enter a password');return}
+  if(on&&!confirm('Turn the web login on? The browser will ask for the user name and password. Forgot it? /weblogin off in the Telegram bot.'))return;
+  if(done(await call('/api/config',{section:'auth',on:on?1:0,user:u,pass:p}),on?'Web login on':'Web login saved'))loadConfig()}
 function acHrsUi(){$('acFrom').disabled=$('acTo').disabled=!$('acHrs').checked}
 async function saveAc(){
   if($('acHrs').checked&&$('acFrom').value==$('acTo').value){toast('Start and end time must differ');return}
