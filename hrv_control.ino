@@ -358,6 +358,9 @@ uint32_t authFailMs[10];        // times of the last wrong logins (ring)
 uint8_t authFailN = 0;
 uint32_t authLockMs = 0;        // logins refused until then (0 = not locked)
 const char AUTH_REALM[] = "HRV controller";
+const int BOOT_BTN = 0;         // BOOT button (GPIO0, free: the Ethernet clock is on GPIO17). Held 10 s = web login off
+uint32_t bootDownMs = 0;        // BOOT pressed since (0 = released)
+String serLine;                 // USB serial command being typed
 Config cfg;
 Desired des = {0, 0, 5, 5};
 bool desDirty = false; uint32_t desDirtyMs = 0;
@@ -4406,6 +4409,31 @@ void handleRaw() {
 // ============================================================ web: config
 // Web login: digest only (a Basic login would carry the password in clear, so it is refused).
 // 10 wrong logins within 2 min lock logins for 2 min. A stale nonce also counts once, which stays far below that.
+void authOff(const char *src) {
+  if (auth.on) { auth.on = 0; saveAuth(); addLog("%s: web login disabled", src); }
+  else Serial.println("Web login is already off.");
+}
+
+// The ways back in without the password, besides Telegram /weblogin off: the USB serial command "weblogin off"
+// (115200 baud) and the BOOT button held for 10 s while running (held at power-up it starts the flash mode instead).
+void authRecoverTick() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\r' && c != '\n') { if (serLine.length() < 40) serLine += c; continue; }
+    serLine.trim(); serLine.toLowerCase();
+    if (serLine == "weblogin off") authOff("USB serial");
+    else if (serLine == "weblogin") Serial.printf("Web login is %s (user %s).\n", auth.on ? "on" : "off", auth.user);
+    else if (serLine.length()) Serial.println("Commands: weblogin, weblogin off");
+    serLine = "";
+  }
+  static uint32_t lastMs = 0;
+  if (millis() - lastMs < 50) return;
+  lastMs = millis();
+  if (digitalRead(BOOT_BTN) == HIGH) { bootDownMs = 0; return; }
+  if (!bootDownMs) { bootDownMs = millis() ? millis() : 1; return; }
+  if (bootDownMs != 1 && millis() - bootDownMs >= 10000) { authOff("BOOT button"); bootDownMs = 1; }   // 1 = done, wait for release
+}
+
 bool authCheck(WebServer &s, Middleware::Callback next) {
   if (!auth.on || !auth.pass[0]) return next();
   uint32_t now = millis();
@@ -5695,6 +5723,7 @@ void handleRelay() {
 // ============================================================ setup / loop
 void setup() {
   Serial.begin(115200);
+  pinMode(BOOT_BTN, INPUT_PULLUP);
   delay(300);
   Serial.println("\nHKL-EA8 HRV controller");
 
@@ -5809,4 +5838,5 @@ void loop() {
   tgTick();
   tnTick();
   saveDesiredIfDirty();
+  authRecoverTick();
 }

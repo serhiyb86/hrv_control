@@ -82,7 +82,7 @@ The basement vent (issue #12) switches the basement fan on **relay 8** and reads
 Put the basement sensor away from the inlet and off cold walls, the outdoor one in the shade and away from the fan outlet.
 
 # Remote access (from outside the home network)
-The web UI has no login and no HTTPS. Anyone who reaches it can switch the unit, change the timer and rules, toggle the relays and write raw Modbus registers (`/api/raw`, `/api/addr`). **Do not port-forward the router to `192.168.1.200`.** Basic auth on the ESP32 would not help, because the password would travel in plain text. TLS on the ESP32 is slow and needs certificates on the device.
+The web UI has no HTTPS. Without the optional web login (below) anyone who reaches it can switch the unit, change the timer and rules, toggle the relays and write raw Modbus registers (`/api/raw`, `/api/addr`). **Do not port-forward the router to `192.168.1.200`, even with the login on**: the login keeps the password itself off the wire, but the pages are not encrypted. TLS on the ESP32 is slow and needs certificates on the device.
 
 Keep the ESP32 LAN-only and get into the LAN through a VPN. Options, best first:
 
@@ -90,7 +90,21 @@ Keep the ESP32 LAN-only and get into the LAN through a VPN. Options, best first:
 2. **WireGuard on the router** (OpenWrt, Keenetic, MikroTik, ASUS, FritzBox and others support it). Same result with no third-party service. It opens one UDP port, but WireGuard doesn't answer unauthenticated packets, so the port looks closed to scanners. Needs a public IP (not CGNAT) and dynamic DNS if the IP changes.
 3. **Cloudflare Tunnel + Cloudflare Access**, for a normal browser URL without a VPN app. Run `cloudflared` on a home machine pointing at `http://192.168.1.200` and put an Access policy in front that allows only your email (one-time code login). Cloudflare handles HTTPS and login. Depends on Cloudflare and needs a domain.
 
-The planned Telegram bot follows the same rule: the ESP32 only makes outgoing connections, so nothing is exposed. Check the Telegram user ID on every message.
+The Telegram bot follows the same rule: the ESP32 only makes outgoing connections, so nothing is exposed. It answers only the allowed chats.
+
+# Web login
+Optional user name and password for the web UI and the whole `/api` (also `/relays`): **Advanced / Modbus** tab → Web login. Turn it on, enter a password twice (6–31 characters), Save. The browser then asks once per session. It is HTTP digest login: the password is never sent, only a hash, and a Basic (plain text) login is refused. After 10 wrong logins within 2 minutes the controller refuses logins for 2 minutes. Use it on top of the VPN or tunnel above, against other devices on the home network, not instead of them.
+
+Scripts: `curl --digest -u admin:yourpass http://192.168.1.200/api/state`.
+
+## Forgot the password
+Any of these turns the login off; the user name and password stay stored, so it can be switched on again on the same card. Other settings are not touched.
+
+1. **Telegram**: send `/weblogin off` to the bot from an allowed chat (`/weblogin` shows the state).
+2. **USB serial**: connect the board by USB, open the serial monitor at 115200 baud (`arduino-cli monitor -p COMx -c baudrate=115200`, or the Arduino IDE Serial Monitor with line ending "Newline") and type `weblogin off`. `weblogin` shows the state.
+3. **BOOT button** (GPIO0): while the controller is running, hold it for 10 seconds. Do not hold it while powering up or resetting: that starts the ESP32 flash mode instead (power-cycle again without the button to leave it).
+
+Re-uploading the sketch does not reset the password (settings live in NVS). Erasing NVS (`esptool erase_region 0x9000 0x5000`) does, but it also resets every other setting.
 
 # Plans to develop the app
 
