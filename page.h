@@ -155,9 +155,9 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <button data-t="dash" class="on">HRV Dashboard</button>
   <button data-t="settings">HRV settings</button>
   <button data-t="auto">HRV Automation</button>
+  <button data-t="energy">HRV Energy</button>
   <button data-t="splits">Split ACs</button>
   <button data-t="bsmt">Basement</button>
-  <button data-t="energy">Energy</button>
   <button data-t="hp">Heat pump</button>
   <button data-t="tg">Telegram</button>
   <button data-t="dbg">Debug</button>
@@ -938,7 +938,7 @@ curl -X POST http://192.168.1.200/api/raw -d slave=3 -d op=r3 -d reg=27 -d cnt=1
       <tr><td><code>POST /api/preset</code> <span class="flag warn">writes</span></td><td><code>m</code> boost | away | stop</td><td>Boost (for the set minutes), Away (until stopped), stop and go back</td></tr>
       <tr><td><code>POST /api/write</code> <span class="flag warn">writes</span></td><td><code>r2</code> … <code>r7</code> = value</td><td>HRV settings registers (bypass, defrost, CO₂ setpoint), each read back</td></tr>
       <tr><td><code>POST /api/addr</code> <span class="flag warn">writes</span></td><td><code>v</code> 1–16</td><td>Change the unit's Modbus address</td></tr>
-      <tr><td><code>GET /api/history</code></td><td><code>range</code> 24h | 7d | 30d | 12m</td><td>Temperatures and energy for the Energy tab</td></tr>
+      <tr><td><code>GET /api/history</code></td><td><code>range</code> 24h | 7d | 30d | 12m</td><td>Temperatures and energy for the HRV Energy tab</td></tr>
       <tr><td><code>GET /api/csv</code></td><td><code>range</code> as above</td><td>The same temperatures as a CSV file</td></tr>
       <tr><td><code>POST /api/history/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the HRV history</td></tr>
       <tr><td><code>POST /api/filter/reset</code></td><td></td><td>Filter replaced: count the running hours from zero</td></tr>
@@ -1989,7 +1989,7 @@ function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{}
   const k=l.kwh||{},kz=k.heat==null?'':k.heat||k.dhw||k.pool?`Heat amount from the WPM: heating ${k.heat} kWh, hot water ${k.dhw} kWh`+(k.pool?`, pool ${k.pool} kWh`:''):
     'The WPM reports no heat amounts (no pressure sensors or heat meter), so the estimates below are used.';
   $('hpKwh').textContent=kz;
-  $('hpPrice').innerHTML=CFG&&CFG.en?`${CFG.en.ep} UAH/kWh <a href="#" onclick="show('energy');return false">(Energy tab)</a>`:'--';
+  $('hpPrice').innerHTML=CFG&&CFG.en?`${CFG.en.ep} UAH/kWh <a href="#" onclick="show('energy');return false">(HRV Energy tab)</a>`:'--';
   const L=l.link;
   $('hpLinkTbl').innerHTML=`<table><tr><th>Reads OK</th><th>Errors</th><th>Last answer</th><th>Last error</th></tr>`+
     `<tr><td>${L.okc}</td><td>${L.errc}</td><td>${L.ago>=0?dur(L.ago)+' ago':'never'}</td><td class="${L.errAgo>=0&&!ok?'errtxt':''}">${L.errAgo>=0?esc(L.err)+', '+dur(L.errAgo)+' ago':'none'}</td></tr></table>`;
