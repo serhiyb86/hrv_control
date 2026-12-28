@@ -122,8 +122,10 @@ input[type=number]{width:80px}
 .stobar>div{height:100%}
 /* ---- split ACs (IR) ---- */
 .seg{display:inline-flex;border:1px solid #c8d0d7;border-radius:7px;overflow:hidden;flex-wrap:wrap}
-.seg button{border:0;background:#fff;padding:6px 10px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7}
+.seg button{border:0;background:#fff;padding:6px 10px;font-size:13px;cursor:pointer;border-right:1px solid #c8d0d7;white-space:nowrap}
 .seg button:last-child{border-right:0}
+.seg.fill{display:flex;flex-wrap:nowrap}
+.seg.fill button{flex:1 1 auto;padding:6px 6px}
 .seg button.on{background:var(--acc);color:#fff}
 .seg button:disabled{opacity:.45;cursor:default}
 .pwr.sm{width:56px;height:56px;font-size:24px}
@@ -563,7 +565,7 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <div class="grid" style="margin-top:12px" id="hpCtl">
     <div class="card">
       <h3>Operating mode <span class="reg">R134</span></h3>
-      <div class="seg" id="hpModeSeg"><button data-m="1">Auto</button><button data-m="0">Summer</button><button data-m="2">Vacation</button><button data-m="3">Party</button><button data-m="4">2nd heat gen.</button></div>
+      <div class="seg fill" id="hpModeSeg"><button data-m="1">Auto</button><button data-m="0">Summer</button><button data-m="2">Vacation</button><button data-m="3">Party</button><button data-m="4">2nd heat gen.</button></div>
       <table style="margin-top:8px">
         <tr><td>Vacation for <span class="reg">R136</span></td><td><input type="number" id="hpVac" min="1" max="150"> days</td></tr>
         <tr><td>Party for <span class="reg">R135</span></td><td><input type="number" id="hpParty" min="1" max="72"> h</td></tr>
