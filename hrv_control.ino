@@ -790,6 +790,11 @@ uint16_t crc16(const uint8_t *d, int len) {
 }
 
 uint32_t gapMs() { uint32_t t = (uint32_t)(3.5 * 11 * 1000.0 / cfg.baud) + 2; return t < 4 ? 4 : t; }
+// Bus silence before a request to another slave than the last one. The WPM (Carel pCO2) ignores most requests that
+// follow the HRV's traffic after only the 3.5-character gap (measured: 25 of 30 failed, 5 of 30 after its own traffic).
+const uint32_t MB_SWITCH_GAP_MS = 100;
+uint32_t mbBusMs = 0;      // end of the last transaction
+uint8_t mbLastSlave = 0;
 
 void uartApply() {
   Serial1.end();
@@ -806,7 +811,8 @@ MbErr mbTransact(uint8_t *req, int len, uint8_t *rx, int rxMax, int expectLen, i
   req[len++] = c & 0xFF; req[len++] = c >> 8;
   const bool sameAsReq = (expectLen == len);   // FC06 reply is identical to the request
 
-  delay(gapMs());
+  uint32_t need = req[0] != mbLastSlave ? MB_SWITCH_GAP_MS : 0, quiet = millis() - mbBusMs;
+  delay(max(gapMs(), quiet < need ? need - quiet : 0));
   while (Serial1.available()) Serial1.read();
   if (RS485_DE >= 0) digitalWrite(RS485_DE, HIGH);
   Serial1.write(req, len);
@@ -831,6 +837,7 @@ MbErr mbTransact(uint8_t *req, int len, uint8_t *rx, int rxMax, int expectLen, i
     if (!sameAsReq || n >= 2 * len) { memmove(rx, rx + len, n - len); n -= len; echoSeen = true; }
     else if (echoSeen) n = 0;    // only our echo came back
   }
+  mbBusMs = millis(); mbLastSlave = req[0];
   mbTxHex = hexStr(req, len);
   mbRxHex = hexStr(rx, n);
 
@@ -3691,8 +3698,11 @@ MbErr wpmRead(bool coil, int reg, int q) {
   int a = reg + wpm.ofs;
   if (a < 0) return MB_BAD;
   MbErr e;
-  if (coil) { uint8_t b[64]; e = mbReadBitsAt(wpm.addr, 1, a, q, b); if (e == MB_OK) memcpy(wpmC + reg, b, q); }
-  else { uint16_t b[20]; e = mbReadAt(wpm.addr, wpm.fc, a, q, b); if (e == MB_OK) memcpy(wpmR + reg, b, 2 * q); }
+  for (int t = 0; t < 2; t++) {   // a timeout is retried once (the pCO2 misses a request now and then)
+    if (coil) { uint8_t b[64]; e = mbReadBitsAt(wpm.addr, 1, a, q, b); if (e == MB_OK) memcpy(wpmC + reg, b, q); }
+    else { uint16_t b[20]; e = mbReadAt(wpm.addr, wpm.fc, a, q, b); if (e == MB_OK) memcpy(wpmR + reg, b, 2 * q); }
+    if (e != MB_TIMEOUT || (!wpmLink && reg == WPM_RANGES[0].lo)) break;   // no retry for the probe while the link is down
+  }
   bool *ok = coil ? wpmCOk : wpmROk;
   for (int i = 0; i < q; i++) ok[reg + i] = e == MB_OK;
   if (e == MB_OK) wpmOkCnt++;
