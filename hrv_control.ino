@@ -46,6 +46,7 @@
 #include <IRutils.h>
 #include <NetworkClientSecure.h>
 #include <HTTPClient.h>
+#include <MD5Builder.h>
 #include "page_gz.h"   // page.h gzip-compressed by tools/gzip_page.py (saves ~70 KB of flash)
 
 // ============================================================ hardware
@@ -4407,8 +4408,6 @@ void handleRaw() {
 }
 
 // ============================================================ web: config
-// Web login: digest only (a Basic login would carry the password in clear, so it is refused).
-// 10 wrong logins within 2 min lock logins for 2 min. A stale nonce also counts once, which stays far below that.
 void authOff(const char *src) {
   if (auth.on) { auth.on = 0; saveAuth(); addLog("%s: web login disabled", src); }
   else Serial.println("Web login is already off.");
@@ -4434,17 +4433,129 @@ void authRecoverTick() {
   if (bootDownMs != 1 && millis() - bootDownMs >= 10000) { authOff("BOOT button"); bootDownMs = 1; }   // 1 = done, wait for release
 }
 
+// Web login: HTTP digest (RFC 7616, MD5, qop=auth), checked here and not with WebServer::authenticate(): older
+// cores keep one nonce for all clients, so a second browser or any unauthenticated request logs the first one out.
+// A nonce = 4 bytes millis + 4 random + MD5(key | both) (key random per boot), so every client
+// can use its own for AUTH_NONCE_MS; after that (or from before a restart) the challenge says stale=true and the
+// browser renews it without asking. Basic logins are refused (the password would travel in clear).
+// Only a wrong password with a valid nonce counts: 10 within 2 min lock logins for 2 min.
+// Not covered by digest: replay of a captured request within the nonce lifetime, and the POST body.
+const uint32_t AUTH_NONCE_MS = 300000;
+uint8_t authKey[32];
+String authOpaque;
+
+String hexOf(const uint8_t *b, size_t n) {
+  static const char *H = "0123456789abcdef";
+  String r; r.reserve(n * 2);
+  for (size_t i = 0; i < n; i++) { r += H[b[i] >> 4]; r += H[b[i] & 15]; }
+  return r;
+}
+
+String md5Hex(const String &t) { MD5Builder m; m.begin(); m.add(t); m.calculate(); return m.toString(); }
+
+// MD5(key | msg): msg has a fixed length, so length extension cannot forge a nonce; MD5Builder exists in every core
+String authMac(const uint8_t *msg, size_t n) {
+  MD5Builder m; m.begin(); m.add(authKey, sizeof authKey); m.add((uint8_t *)msg, n); m.calculate();
+  return m.toString();
+}
+
+bool sameText(const String &a, const String &b) {   // constant time for equal lengths
+  if (a.length() != b.length()) return false;
+  uint8_t d = 0;
+  for (size_t i = 0; i < a.length(); i++) d |= (uint8_t)(a[i] ^ b[i]);
+  return d == 0;
+}
+
+void authInit() {
+  for (size_t i = 0; i < sizeof authKey; i += 4) { uint32_t r = esp_random(); memcpy(authKey + i, &r, 4); }
+  uint8_t o[16];
+  for (size_t i = 0; i < sizeof o; i += 4) { uint32_t r = esp_random(); memcpy(o + i, &r, 4); }
+  authOpaque = hexOf(o, sizeof o);
+}
+
+String authNonce() {
+  uint8_t m[8];
+  uint32_t t = millis(), r = esp_random();
+  for (int i = 0; i < 4; i++) { m[i] = t >> (24 - 8 * i); m[4 + i] = r >> (24 - 8 * i); }
+  return hexOf(m, 8) + authMac(m, 8);
+}
+
+// age of a nonce we issued in ms, -1 = not ours (bad format, bad signature, before a restart)
+int32_t authNonceAge(const String &n) {
+  if (n.length() != 48) return -1;
+  uint8_t m[8];
+  for (int i = 0; i < 8; i++) {
+    char hx[3] = {n[2 * i], n[2 * i + 1], 0}, *e;
+    m[i] = (uint8_t)strtoul(hx, &e, 16);
+    if (*e) return -1;
+  }
+  if (!sameText(authMac(m, 8), n.substring(16))) return -1;
+  uint32_t t = ((uint32_t)m[0] << 24) | ((uint32_t)m[1] << 16) | ((uint32_t)m[2] << 8) | m[3];
+  uint32_t age = millis() - t;
+  return age > 0x7FFFFFFF ? -1 : (int32_t)age;
+}
+
+// value of key="…" or key=… in a digest header; the key must start the header or follow a space or comma
+String authParam(const String &h, const char *key) {
+  size_t kl = strlen(key);
+  for (int i = h.indexOf(key); i >= 0; i = h.indexOf(key, i + 1)) {
+    if (i > 0 && h[i - 1] != ' ' && h[i - 1] != ',') continue;
+    int v = i + kl;
+    while (v < (int)h.length() && h[v] == ' ') v++;
+    if (v >= (int)h.length() || h[v] != '=') continue;
+    v++;
+    while (v < (int)h.length() && h[v] == ' ') v++;
+    if (v < (int)h.length() && h[v] == '"') { int e = h.indexOf('"', v + 1); return e < 0 ? String("") : h.substring(v + 1, e); }
+    int e = h.indexOf(',', v);
+    String r = e < 0 ? h.substring(v) : h.substring(v, e);
+    r.trim();
+    return r;
+  }
+  return "";
+}
+
+const char *methodName(HTTPMethod m) {
+  switch (m) {
+    case HTTP_GET: return "GET";
+    case HTTP_POST: return "POST";
+    case HTTP_PUT: return "PUT";
+    case HTTP_DELETE: return "DELETE";
+    case HTTP_PATCH: return "PATCH";
+    case HTTP_HEAD: return "HEAD";
+    case HTTP_OPTIONS: return "OPTIONS";
+    default: return "";
+  }
+}
+
 bool authCheck(WebServer &s, Middleware::Callback next) {
   if (!auth.on || !auth.pass[0]) return next();
   uint32_t now = millis();
   if (authLockMs && now - authLockMs < 120000UL) { s.send(429, "text/plain", "Too many wrong logins, try again in 2 minutes"); return true; }
   authLockMs = 0;
-  bool ok = s.authenticate([](HTTPAuthMethod mode, String user, String params[]) -> String * {
-    (void)params;
-    return mode == DIGEST_AUTH && user.equalsConstantTime(auth.user) ? new String(auth.pass) : nullptr;
-  });
-  if (ok) return next();
-  if (s.hasHeader("Authorization")) {
+  bool stale = false, wrong = false;
+  String h = s.header("Authorization");
+  if (h.startsWith("Digest ")) {
+    h = h.substring(7);
+    String user = authParam(h, "username"), realm = authParam(h, "realm"), nonce = authParam(h, "nonce");
+    String uri = authParam(h, "uri"), resp = authParam(h, "response"), qop = authParam(h, "qop");
+    String nc = authParam(h, "nc"), cnonce = authParam(h, "cnonce"), opaque = authParam(h, "opaque");
+    String path = uri;
+    int q = path.indexOf('?');
+    if (q >= 0) path = path.substring(0, q);
+    int32_t age = authNonceAge(nonce);
+    if (age < 0 || !sameText(opaque, authOpaque)) stale = true;   // not our nonce (e.g. from before a restart): renew, no count
+    else if (realm != AUTH_REALM || path != s.uri() || resp.length() != 32 || (qop.length() && qop != "auth")) wrong = true;
+    else {
+      String ha1 = md5Hex(user + ':' + realm + ':' + auth.pass);
+      String ha2 = md5Hex(String(methodName(s.method())) + ':' + uri);
+      String exp = qop.length() ? md5Hex(ha1 + ':' + nonce + ':' + nc + ':' + cnonce + ":auth:" + ha2) : md5Hex(ha1 + ':' + nonce + ':' + ha2);
+      resp.toLowerCase();
+      if (!sameText(user, auth.user) || !sameText(exp, resp)) wrong = true;
+      else if ((uint32_t)age < AUTH_NONCE_MS) return next();
+      else stale = true;
+    }
+  } else if (h.length()) wrong = true;   // Basic or another scheme
+  if (wrong) {
     uint32_t oldest = authFailMs[authFailN];
     authFailMs[authFailN] = now; authFailN = (authFailN + 1) % 10;
     if (oldest && now - oldest < 120000UL) {
@@ -4453,7 +4564,10 @@ bool authCheck(WebServer &s, Middleware::Callback next) {
       addLog("Web: 10 wrong logins within 2 min (last from %s), logins locked for 2 min", s.client().remoteIP().toString().c_str());
     }
   }
-  s.requestAuthentication(DIGEST_AUTH, AUTH_REALM, "Login required");
+  String c = String("Digest realm=\"") + AUTH_REALM + "\", qop=\"auth\", algorithm=MD5, nonce=\"" + authNonce() + "\", opaque=\"" + authOpaque + "\"";
+  if (stale) c += ", stale=true";
+  s.sendHeader("WWW-Authenticate", c);
+  s.send(401, "text/plain", "Login required");
   return true;
 }
 
@@ -5724,6 +5838,7 @@ void handleRelay() {
 void setup() {
   Serial.begin(115200);
   pinMode(BOOT_BTN, INPUT_PULLUP);
+  authInit();
   delay(300);
   Serial.println("\nHKL-EA8 HRV controller");
 
