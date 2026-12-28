@@ -4566,8 +4566,8 @@ bool authCheck(WebServer &s, Middleware::Callback next) {
     }
   } else if (h.length()) wrong = true;   // Basic or another scheme
   if (wrong) {
-    uint32_t oldest = authFailMs[authFailN];
-    authFailMs[authFailN] = now; authFailN = (authFailN + 1) % 10;
+    authFailMs[authFailN] = now ? now : 1; authFailN = (authFailN + 1) % 10;
+    uint32_t oldest = authFailMs[authFailN];   // the 10th last wrong login, this one included
     if (oldest && now - oldest < 120000UL) {
       authLockMs = now ? now : 1;
       memset(authFailMs, 0, sizeof authFailMs);
