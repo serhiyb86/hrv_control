@@ -206,7 +206,7 @@ struct AuthCfg { uint32_t magic; uint8_t on; char user[24]; char pass[32]; };
 const uint32_t PRS_MAGIC = 0x50525331;   // "PRS1"
 struct PrRun { uint32_t magic; uint8_t m, pOn, pS, pE; uint32_t endT; };   // m 0 none, 1 boost, 2 away; endT 0 = unknown
 enum TnKey { TN_LINK, TN_SENS, TN_WALL, TN_FROST, TN_HOT, TN_BYP, TN_HEALTH, TN_STO, TN_BSRH, TN_BSCOLD, TN_BSLIM, TN_BSSEN,
-             TN_HPFLT, TN_HPPRES, TN_HPLOCK, TN_HPCYC, TN_HPLINK, TN_N };
+             TN_HPFLT, TN_HPPRES, TN_HPLOCK, TN_HPCYC, TN_HPLINK, TN_HP2FLT, TN_HP2PRES, TN_HP2LOCK, TN_HP2CYC, TN_HP2LINK, TN_N };
 
 enum MbErr { MB_OK, MB_TIMEOUT, MB_CRC, MB_EXCEPTION, MB_BAD };
 
@@ -306,7 +306,9 @@ typedef std::function<void(const BsRec &)> BsRecCb;
 const uint32_t WPM_MAGIC = 0x57504D32;   // "WPM2" (WPM1 had no flow / kw)
 const int WPM_NR = 240, WPM_NC = 128;    // registers 0..239 and coils 0..127 are kept
 // ds: settings with decimals (hysteresis R22) stored x10 (1) or whole (0); added later, an older blob without it gets 1
-struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; uint8_t ds; };   // blk = max registers per request, poll s
+// name: shown in the UI, logs, alerts and the bot (House HP / Garage HP by default); added with the second heat pump
+struct WpmCfg { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; uint8_t ds; char name[16]; };   // blk = max registers per request, poll s
+struct WpmCfgV2 { uint32_t magic; uint8_t on, addr, fc; int8_t ofs; uint8_t ts, blk, poll; float flow, kw; uint8_t ds; };   // blob before the name
 // Hot water block of the WPM (time function 7, registers 193..207) saved before "Stop hot water", written back on Resume.
 // Own NVS key "wpmdhw".
 const uint32_t WPD_MAGIC = 0x57504431;   // "WPD1"
@@ -337,6 +339,30 @@ typedef std::function<void(const WpmHour &)> WpmHourCb;
 typedef std::function<void(const WpmDay &)> WpmDayCb;
 struct WpmRange { uint8_t coil; uint16_t lo, hi; uint8_t slow; };   // slow: every 5 min instead of every poll
 struct MbSnap { uint32_t ok, fail, errMs; String err, tx, rx; };  // Modbus counters, kept around reads of other slaves
+// Two heat pump managers (House HP = 0, Garage HP = 1), each with all its state here. The heat pump code works on the
+// current one, wpmI: the old global names (wpm, wpmR, wpmLink, ...) are macros for wpmP[wpmI] fields (see below).
+// Entry points select the pump: the poll / minute loops go over both, web handlers take hp=0|1 (WpmUse), the bot
+// screens and buttons carry the index. NVS keys: "wpm" / "wpmdhw" (House), "wpm2" / "wpmdhw2" (Garage). History
+// folders on the wpm partition: /m /h /d /e (House) and /2m /2h /2d /2e (Garage).
+const int WPM_N = 2;
+struct WpmState {
+  WpmCfg cfg; WpmDhwSave dhw;
+  uint16_t R[WPM_NR]; bool ROk[WPM_NR], RAbs[WPM_NR];   // value, read in the last cycle, answers "not there"
+  uint8_t C[WPM_NC]; bool COk[WPM_NC], CAbs[WPM_NC];
+  bool link; uint8_t fails; uint16_t timeoutLog;         // timeoutLog: bit per range, block timeout logged
+  uint32_t pollMs, slowMs, okMs, okCnt, errCnt, errMs;
+  String err;
+  WpmAcc acc; WpmMin buf[5]; int bufN;
+  uint32_t sampleMs, lastHour, lastDay, evDay, tdMs;
+  int evN, compPrev, evSt, evFlt, evLock;
+  bool histInit;
+  WpmDay td; bool tdOk;                                  // today, cached for a minute
+  int32_t hrsD[4], hrsM[4];                              // run hours today / this month (-1 = not known), same cache
+  uint32_t starts[24]; int startN;                       // millis of the last compressor starts (ring), for short-cycling
+  uint32_t lostMs, lockMs;
+  int ntFlt, ntLock, ntPres;                             // last state the alerts saw (-1 = not yet)
+};
+struct WpmUse { uint8_t o; WpmUse(int i) : o(0) { extern uint8_t wpmI; o = wpmI; wpmI = i; } ~WpmUse() { extern uint8_t wpmI; wpmI = o; } };   // select a pump for a scope
 
 // Storage guard: one entry per history folder on the main file system. keep = days (0 = no retention), kind = file name
 // YYYYMMDD (0), YYYYMM (1), YYYY (2); prio = order of deletion on low space (0 first), -1 = never deleted by the guard.
@@ -462,13 +488,15 @@ const int HIST_PRIO_MAX = 5;
 const uint32_t STO_LOW = 80 * 1024, STO_STOP = 16 * 1024;   // guard deletes below STO_LOW free; nothing is written below STO_STOP
 uint32_t stoHour = 0;
 // Heat pump history on its own partition: minutes go first on low space, then the change log, then hours; days never
-const HistDir WPM_DIRS[] = {
-  {"/m", "Heat pump minutes", 8, 0, 0}, {"/e", "Heat pump changes", 92, 1, 1}, {"/h", "Heat pump hours", 366, 1, 2},
-  {"/d", "Heat pump days", 1827, 2, -1},
+// Per pump; with both pumps read, minutes are kept 4 days and hours 6 months so both fit (wpmDirsUpdate)
+HistDir WPM_DIRS[8] = {
+  {"/m", "", 8, 0, 0}, {"/e", "", 92, 1, 1}, {"/h", "", 366, 1, 2}, {"/d", "", 1827, 2, -1},
+  {"/2m", "", 8, 0, 0}, {"/2e", "", 92, 1, 1}, {"/2h", "", 366, 1, 2}, {"/2d", "", 1827, 2, -1},
 };
+char wpmDirWhat[8][28];
 fs::LittleFSFS wpmLfs;
 HistFs FM = {&LittleFS, "main", "/littlefs", HIST_DIRS, sizeof HIST_DIRS / sizeof *HIST_DIRS, HIST_PRIO_MAX, false, 0, 0, 0, 0, "", false};
-HistFs FW = {&wpmLfs, "wpm", "/wpmfs", WPM_DIRS, sizeof WPM_DIRS / sizeof *WPM_DIRS, 2, false, 0, 0, 0, 0, "", false};
+HistFs FW = {&wpmLfs, "wpm", "/wpmfs", WPM_DIRS, 8, 2, false, 0, 0, 0, 0, "", false};
 
 BsCfg bs;
 BsSen bsIn = {NAN, NAN, 0, 0, 0, 0, "not read yet"}, bsOut = {NAN, NAN, 0, 0, 0, 0, "not read yet"};
@@ -484,25 +512,55 @@ uint32_t bsLastDay = 0; bool bsHistInit = false;
 const char *BS_ST[] = {"disabled", "off", "waiting", "drying", "cooling", "warming", "blocked", "manual run"};
 const char *BS_ST_UK[] = {"вимкнено", "вимк", "очікує", "осушує", "охолоджує", "прогріває", "заблоковано", "ручний запуск"};
 
-WpmCfg wpm;
-uint16_t wpmR[WPM_NR]; bool wpmROk[WPM_NR], wpmRAbs[WPM_NR];   // value, read in the last cycle, answers "not there"
-uint8_t wpmC[WPM_NC]; bool wpmCOk[WPM_NC], wpmCAbs[WPM_NC];
-bool wpmLink = false; uint8_t wpmFails = 0; uint16_t wpmTimeoutLog = 0;   // bit per range: block timeout logged
-uint32_t wpmPollMs = 0, wpmSlowMs = 0, wpmOkMs = 0, wpmOkCnt = 0, wpmErrCnt = 0, wpmErrMs = 0;
-String wpmErr = "not read yet";
-WpmAcc wpmAcc = {};
-WpmMin wpmBuf[5]; int wpmBufN = 0;
-uint32_t wpmSampleMs = 0, wpmLastHour = 0, wpmLastDay = 0, wpmEvDay = 0, wpmTdMs = 0;
-int wpmEvN = 0, wpmCompPrev = -1, wpmEvSt = -1, wpmEvFlt = -1, wpmEvLock = -1;
-bool wpmHistInit = false;
-WpmDay wpmTd = {}; bool wpmTdOk = false;              // today, cached for a minute
-int32_t wpmHrsD[4], wpmHrsM[4];                      // run hours today / this month (-1 = not known), same cache
+WpmState wpmP[WPM_N];
+uint8_t wpmI = 0;                                    // the pump the heat pump code works on now
+#define wpm (wpmP[wpmI].cfg)
+#define wpmDhw (wpmP[wpmI].dhw)
+#define wpmR (wpmP[wpmI].R)
+#define wpmROk (wpmP[wpmI].ROk)
+#define wpmRAbs (wpmP[wpmI].RAbs)
+#define wpmC (wpmP[wpmI].C)
+#define wpmCOk (wpmP[wpmI].COk)
+#define wpmCAbs (wpmP[wpmI].CAbs)
+#define wpmLink (wpmP[wpmI].link)
+#define wpmFails (wpmP[wpmI].fails)
+#define wpmTimeoutLog (wpmP[wpmI].timeoutLog)
+#define wpmPollMs (wpmP[wpmI].pollMs)
+#define wpmSlowMs (wpmP[wpmI].slowMs)
+#define wpmOkMs (wpmP[wpmI].okMs)
+#define wpmOkCnt (wpmP[wpmI].okCnt)
+#define wpmErrCnt (wpmP[wpmI].errCnt)
+#define wpmErrMs (wpmP[wpmI].errMs)
+#define wpmErr (wpmP[wpmI].err)
+#define wpmAcc (wpmP[wpmI].acc)
+#define wpmBuf (wpmP[wpmI].buf)
+#define wpmBufN (wpmP[wpmI].bufN)
+#define wpmSampleMs (wpmP[wpmI].sampleMs)
+#define wpmLastHour (wpmP[wpmI].lastHour)
+#define wpmLastDay (wpmP[wpmI].lastDay)
+#define wpmEvDay (wpmP[wpmI].evDay)
+#define wpmTdMs (wpmP[wpmI].tdMs)
+#define wpmEvN (wpmP[wpmI].evN)
+#define wpmCompPrev (wpmP[wpmI].compPrev)
+#define wpmEvSt (wpmP[wpmI].evSt)
+#define wpmEvFlt (wpmP[wpmI].evFlt)
+#define wpmEvLock (wpmP[wpmI].evLock)
+#define wpmHistInit (wpmP[wpmI].histInit)
+#define wpmTd (wpmP[wpmI].td)
+#define wpmTdOk (wpmP[wpmI].tdOk)
+#define wpmHrsD (wpmP[wpmI].hrsD)
+#define wpmHrsM (wpmP[wpmI].hrsM)
+#define wpmStarts (wpmP[wpmI].starts)
+#define wpmStartN (wpmP[wpmI].startN)
+#define wpmLostMs (wpmP[wpmI].lostMs)
+#define wpmLockMs (wpmP[wpmI].lockMs)
+#define wpmNtFlt (wpmP[wpmI].ntFlt)
+#define wpmNtLock (wpmP[wpmI].ntLock)
+#define wpmNtPres (wpmP[wpmI].ntPres)
+#define WTN(k) ((TnKey)((k) + wpmI * (TN_HPLINK - TN_HPFLT + 1)))   // the current pump's alert key
 const uint8_t WPM_HREG[4] = {64, 66, 68, 69};
-WpmDhwSave wpmDhw;
-HpTn hpn;
-uint32_t wpmStarts[24]; int wpmStartN = 0;           // millis of the last compressor starts (ring), for short-cycling
-uint32_t wpmLostMs = 0, wpmLockMs = 0;
-int wpmNtFlt = -1, wpmNtLock = -1, wpmNtPres = -1;    // last state the alerts saw (-1 = not yet)
+HpTn hpn;                                            // alert switches, the same for both heat pumps
+const char *WPM_DIRN[WPM_N][4] = {{"/m", "/h", "/d", "/e"}, {"/2m", "/2h", "/2d", "/2e"}};
 // Order matters: days / hours before the mode that uses them
 const WpmSet WPM_SETS[] = {
   {"party", "party hours", 135, 0, 72, 0}, {"vac", "vacation days", 136, 0, 150, 0}, {"mode", "operating mode", 134, 0, 4, 0},
@@ -694,15 +752,24 @@ void loadConfig() {
   bsDaySavedSec = bsDay.sec;
   if (prefs.getBytesLength("bsn") == sizeof bsn) prefs.getBytes("bsn", &bsn, sizeof bsn);
   if (bsn.magic != BSN_MAGIC) bsn = {BSN_MAGIC, 1, 75, 6, 1, 5, 1, 1};
-  size_t wl = prefs.getBytesLength("wpm");
-  wpm.magic = 0;
-  if (wl == sizeof wpm) prefs.getBytes("wpm", &wpm, sizeof wpm);
-  else if (wl == offsetof(WpmCfg, ds)) { prefs.getBytes("wpm", &wpm, wl); wpm.ds = 1; }   // saved before ds existed
-  if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, 1, 3, 0, 0, 20, 10, 0.0f, 3.0f, 1};
+  for (wpmI = 0; wpmI < WPM_N; wpmI++) {
+    const char *key = wpmI ? "wpm2" : "wpm", *dkey = wpmI ? "wpmdhw2" : "wpmdhw";
+    size_t wl = prefs.getBytesLength(key);
+    memset(&wpm, 0, sizeof wpm);
+    if (wl == sizeof wpm) prefs.getBytes(key, &wpm, sizeof wpm);
+    else if (wl == sizeof(WpmCfgV2)) prefs.getBytes(key, &wpm, wl);                                  // saved before the name
+    else if (wl == offsetof(WpmCfgV2, ds)) { prefs.getBytes(key, &wpm, wl); wpm.ds = 1; }           // saved before ds existed
+    if (wpm.magic != WPM_MAGIC) wpm = {WPM_MAGIC, 0, (uint8_t)(wpmI ? 5 : 1), 3, 0, 0, 20, 10, 0.0f, 3.0f, 1, ""};
+    wpm.name[sizeof wpm.name - 1] = 0;
+    if (!wpm.name[0]) strlcpy(wpm.name, wpmI ? "Garage HP" : "House HP", sizeof wpm.name);
+    if (prefs.getBytesLength(dkey) == sizeof wpmDhw) prefs.getBytes(dkey, &wpmDhw, sizeof wpmDhw);
+    if (wpmDhw.magic != WPD_MAGIC) { memset(&wpmDhw, 0, sizeof wpmDhw); wpmDhw.magic = WPD_MAGIC; }
+    wpmErr = "not read yet"; wpmCompPrev = wpmEvSt = wpmEvFlt = wpmEvLock = -1; wpmNtFlt = wpmNtLock = wpmNtPres = -1;
+  }
+  wpmI = 0;
+  wpmDirsUpdate();
   if (prefs.getBytesLength("hpn") == sizeof hpn) prefs.getBytes("hpn", &hpn, sizeof hpn);
   if (hpn.magic != HPN_MAGIC) hpn = {HPN_MAGIC, 1, 1, 1, 0, 1, 4, 1};
-  if (prefs.getBytesLength("wpmdhw") == sizeof wpmDhw) prefs.getBytes("wpmdhw", &wpmDhw, sizeof wpmDhw);
-  if (wpmDhw.magic != WPD_MAGIC) { memset(&wpmDhw, 0, sizeof wpmDhw); wpmDhw.magic = WPD_MAGIC; }
 }
 
 void bsDefaults() {
@@ -767,9 +834,20 @@ void savePrs() { prefs.putBytes("prs", &prs, sizeof prs); }
 void saveDbg() { prefs.putBytes("dbg", &dbg, sizeof dbg); }
 void saveBs() { prefs.putBytes("bs", &bs, sizeof bs); }
 void saveBsn() { prefs.putBytes("bsn", &bsn, sizeof bsn); }
-void saveWpm() { prefs.putBytes("wpm", &wpm, sizeof wpm); }
+void saveWpm() { prefs.putBytes(wpmI ? "wpm2" : "wpm", &wpm, sizeof wpm); }
 void saveHpn() { prefs.putBytes("hpn", &hpn, sizeof hpn); }
-void saveWpmDhw() { prefs.putBytes("wpmdhw", &wpmDhw, sizeof wpmDhw); }
+void saveWpmDhw() { prefs.putBytes(wpmI ? "wpmdhw2" : "wpmdhw", &wpmDhw, sizeof wpmDhw); }
+// History folder names ("House HP minutes") and retention: shorter while both pumps are read, so both fit
+void wpmDirsUpdate() {
+  bool both = wpmP[0].cfg.on && wpmP[1].cfg.on;
+  const char *W[4] = {"minutes", "changes", "hours", "days"};
+  for (int k = 0; k < 8; k++) {
+    snprintf(wpmDirWhat[k], sizeof wpmDirWhat[k], "%s %s", wpmP[k / 4].cfg.name, W[k % 4]);
+    WPM_DIRS[k].what = wpmDirWhat[k];
+    if (k % 4 == 0) WPM_DIRS[k].keep = both ? 4 : 8;
+    if (k % 4 == 2) WPM_DIRS[k].keep = both ? 183 : 366;
+  }
+}
 void saveBsDay() { prefs.putBytes("bsday", &bsDay, sizeof bsDay); bsDaySavedSec = bsDay.sec; }
 
 void saveDesiredIfDirty() {
@@ -1723,7 +1801,7 @@ void tgCommandsFor(bool uk, int64_t chat) {
     {"bypass", "ByPass cond (free cooling by bypass)", "ByPass cond (вільне охолодження через байпас)"},
     {"split", "Split ACs remote", "Пульт кондиціонерів"},
     {"basement", "Basement vent: humidity, fan", "Вентиляція підвалу: вологість, вентилятор"},
-    {"heatpump", "Heat pump: state, mode, hot water", "Тепловий насос: стан, режим, гаряча вода"},
+    {"heatpump", "Heat pumps: state, mode, hot water", "Теплові насоси: стан, режим, гаряча вода"},
     {"today", "Energy report for today", "Звіт за сьогодні (англійською)"},
     {"week", "Energy report for the last 7 days", "Звіт за 7 днів (англійською)"},
     {"lang", "Language: Українська / English", "Мова: українська / English"},
@@ -1812,6 +1890,11 @@ String tgBsLine() {   // one line for /status
 }
 
 // ---- heat pump in the bot
+int tgHpN() { return (wpmP[0].cfg.on ? 1 : 0) + (wpmP[1].cfg.on ? 1 : 0); }   // heat pumps read
+String tgHpBtn() {   // menu button: the one heat pump read, or both
+  if (tgHpN() == 2) return tgB(L("🔥 Heat pumps", "🔥 Теплові насоси"), "hp");
+  return tgB("🔥 " + String(wpmP[wpmP[0].cfg.on ? 0 : 1].cfg.name), "hp");
+}
 String tgHpSt() {   // status in the user's language, with the lock reason
   int st = wpmReg(14);
   if (st < 0) return "—";
@@ -1842,9 +1925,9 @@ String tgHpLine() {   // one line for /status
 }
 
 String tgHpText() {
-  String t = L("🔥 Heat pump: ", "🔥 Тепловий насос: ");
+  String t = "🔥 " + String(wpm.name) + ": ";
   if (!wpm.on) return t + L("not read (enable it on the Heat pump tab of the web UI)", "не читається (увімкніть на вкладці Heat pump веб-інтерфейсу)");
-  if (!wpmLink) return t + L("⚠️ no link to the heat pump manager (", "⚠️ немає зв'язку з менеджером ТН (") + wpmErr + ")";
+  if (!wpmLink) return t + L("⚠️ no link (", "⚠️ немає зв'язку (") + wpmErr + ")";
   t += tgHpSt();
   String f = tgHpFlt();
   if (f.length()) t += "\n" + f;
@@ -1868,7 +1951,7 @@ String tgHpText() {
 
 // d = "m:<mode>", "d:1" / "d:0" (stop / resume hot water), "s+" / "s-" (parallel shift), "w+" / "w-" (hot water target)
 String tgHp(const String &d, const String &src) {
-  if (!wpm.on || !wpmLink) return L("No link to the heat pump manager", "Немає зв'язку з менеджером ТН");
+  if (!wpm.on || !wpmLink) return L("No link to ", "Немає зв'язку з ") + String(wpm.name);
   auto set = [](const char *k) -> const WpmSet & { for (const WpmSet &s : WPM_SETS) if (!strcmp(s.k, k)) return s; return WPM_SETS[0]; };
   String e;
   if (d.startsWith("m:")) {
@@ -1957,7 +2040,7 @@ String tgStatusTxt() {
   } else t += L("\n⏱ Timer off", "\n⏱ Таймер вимкнено");
   t += "\n🌬 ByPass cond: " + tgAcState();
   if (bs.on) t += L("\n💧 Basement: ", "\n💧 Підвал: ") + tgBsLine();
-  if (wpm.on) t += L("\n🔥 Heat pump: ", "\n🔥 Тепловий насос: ") + tgHpLine();
+  for (int i = 0; i < WPM_N; i++) { WpmUse u(i); if (wpm.on) t += "\n🔥 " + String(wpm.name) + ": " + tgHpLine(); }
   if (tn.evFilt) t += L("\n🧽 Filter: ", "\n🧽 Фільтр: ") + (trUk ? String(filt.runMin / 60) + " год з " + String(tn.filtH) + " год" : filtTxt());
   for (int i = 0; i < SPL_MAX; i++) if (splUsed(i)) t += String("\n❄️ ") + spl[i].name + ": " + tgSplLine(i);
   return t + tgUpdated();
@@ -1997,6 +2080,11 @@ String tgReportDay(uint32_t d0, uint32_t d1, const String &title) {
 
 // Heat pump part of the daily report (English, like the reports); "" without records
 String tgReportHp(uint32_t d0, uint32_t d1) {
+  String r;
+  for (int i = 0; i < WPM_N; i++) { WpmUse u(i); r += tgReportHp1(d0, d1); }
+  return r;
+}
+String tgReportHp1(uint32_t d0, uint32_t d1) {
   if (!FW.ok) return "";
   WpmDay a = {}; bool any = false;
   double o = 0; uint32_t on = 0;
@@ -2006,7 +2094,7 @@ String tgReportHp(uint32_t d0, uint32_t d1) {
     if (d.tp[0] != NOVAL) { o += (double)d.tp[0] * d.n; on += d.n; }
   });
   if (!any) return "";
-  String t = "\n<b>🔥 Heat pump</b>\n<pre>Compressor " + tgDur(a.comp);
+  String t = "\n<b>🔥 " + hEsc(wpm.name) + "</b>\n<pre>Compressor " + tgDur(a.comp);
   t += "\nStarts     " + String(a.starts) + " (max " + String(a.maxH) + " / h)";
   t += "\nHeating    " + tgDur(a.heat) + "\nHot water  " + tgDur(a.dhw);
   if (a.lock) t += "\nLocked     " + tgDur(a.lock * 60UL);
@@ -2098,7 +2186,7 @@ const char TG_HELP[] =
   "/bypass — ByPass cond (free cooling by bypass)\n"
   "/split — split ACs remote\n"
   "/basement — basement vent: humidity, fan Auto / Off / Run\n"
-  "/heatpump — heat pump: state, mode, hot water stop, heating curve shift\n"
+  "/heatpump — heat pumps (House HP, Garage HP): state, mode, hot water stop, heating curve shift\n"
   "/today, /week — energy reports\n"
   "/lang — Українська / English\n"
   "/weblogin — web login state; /weblogin off turns it off\n\n"
@@ -2113,7 +2201,7 @@ const char TG_HELP_UK[] =
   "/bypass — ByPass cond (вільне охолодження через байпас)\n"
   "/split — пульт кондиціонерів\n"
   "/basement — вентиляція підвалу: вологість, вентилятор Авто / Вимк / Запуск\n"
-  "/heatpump — тепловий насос: стан, режим, зупинка гарячої води, зсув кривої опалення\n"
+  "/heatpump — теплові насоси (House HP, Garage HP): стан, режим, зупинка гарячої води, зсув кривої опалення\n"
   "/today, /week — звіти по енергії (англійською)\n"
   "/lang — English / Українська\n"
   "/weblogin — стан входу у веб-інтерфейс; /weblogin off вимикає його\n\n"
@@ -2143,9 +2231,9 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB(L("Exhaust −", "Витяжка −"), "e-") + "," + tgB(L("Exhaust +", "Витяжка +"), "e+"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
-    if (bs.on || wpm.on)
-      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && wpm.on ? "," : "") +
-                (wpm.on ? tgB(L("🔥 Heat pump", "🔥 Тепловий насос"), "hp") : String("")));
+    if (bs.on || tgHpN())
+      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && tgHpN() ? "," : "") +
+                (tgHpN() ? tgHpBtn() : String("")));
     kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "st") + "," + back);
   } else if (scr == "b") {
     t = String("🌬 ByPass cond: ") + (ac.on ? Lc("enabled", "увімкнено") : Lc("disabled", "вимкнено"));
@@ -2235,19 +2323,34 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     }
     kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "bs") + "," + back);
     t += tgUpdated();
-  } else if (scr == "hp") {
+  } else if (scr == "hp" && tgHpN() == 2) {   // both heat pumps read: pick one
+    t = L("🔥 Heat pumps", "🔥 Теплові насоси");
+    String row;
+    for (int i = 0; i < WPM_N; i++) {
+      WpmUse u(i);
+      t += "\n\n" + String(wpm.name) + ": " + tgHpLine();
+      row += String(i ? "," : "") + tgB("🔥 " + String(wpm.name), "hp" + String(i));
+    }
+    kbRow(kb, row);
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "hp") + "," + back);
+    t += tgUpdated();
+  } else if (scr == "hp" || scr == "hp0" || scr == "hp1") {
+    int hi = scr == "hp1" ? 1 : scr == "hp0" ? 0 : (wpmP[1].cfg.on && !wpmP[0].cfg.on ? 1 : 0);
+    WpmUse u(hi);
+    String pre = "hp:" + String(hi) + ":";
     t = tgHpText();
     if (wpm.on && wpmLink) {
       int m = wpmReg(134);
-      auto mb = [&](int i, const String &extra) { return tgB(String(m == i ? "● " : "") + Lc(WPM_MODE_TG[i], WPM_MODE_UK[i]) + extra, "hp:m:" + String(i)); };
+      auto mb = [&](int i, const String &extra) { return tgB(String(m == i ? "● " : "") + Lc(WPM_MODE_TG[i], WPM_MODE_UK[i]) + extra, pre + "m:" + String(i)); };
       int vd = wpmROk[136] && wpmR[136] ? wpmR[136] : 14, ph = wpmROk[135] && wpmR[135] ? wpmR[135] : 4;
       kbRow(kb, mb(1, "") + "," + mb(0, ""));
       kbRow(kb, mb(3, " " + String(ph) + Lc(" h", " год")) + "," + mb(2, " " + String(vd) + Lc(" d", " дн")));
-      kbRow(kb, wpmCoil(125) == 1 ? tgB(L("▶️ Resume hot water", "▶️ Відновити гарячу воду"), "hp:d:0") : tgB(L("⛔ Stop hot water", "⛔ Зупинити гарячу воду"), "hp:d:1"));
-      kbRow(kb, tgB(L("Shift −1 K", "Зсув −1 K"), "hp:s-") + "," + tgB(L("Shift +1 K", "Зсув +1 K"), "hp:s+"));
-      kbRow(kb, tgB(L("Hot water −1 °C", "Гаряча вода −1 °C"), "hp:w-") + "," + tgB(L("Hot water +1 °C", "Гаряча вода +1 °C"), "hp:w+"));
+      kbRow(kb, wpmCoil(125) == 1 ? tgB(L("▶️ Resume hot water", "▶️ Відновити гарячу воду"), pre + "d:0") : tgB(L("⛔ Stop hot water", "⛔ Зупинити гарячу воду"), pre + "d:1"));
+      kbRow(kb, tgB(L("Shift −1 K", "Зсув −1 K"), pre + "s-") + "," + tgB(L("Shift +1 K", "Зсув +1 K"), pre + "s+"));
+      kbRow(kb, tgB(L("Hot water −1 °C", "Гаряча вода −1 °C"), pre + "w-") + "," + tgB(L("Hot water +1 °C", "Гаряча вода +1 °C"), pre + "w+"));
     }
-    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "hp") + "," + back);
+    kbRow(kb, tgB(L("🔄 Refresh", "🔄 Оновити"), "hp" + String(hi)) + "," +
+              (tgHpN() == 2 ? tgB(L("⬅️ Heat pumps", "⬅️ Теплові насоси"), "hp") : back));
     t += tgUpdated();
   } else if (scr == "td" || scr == "wk") {
     bool uk = trUk;
@@ -2268,9 +2371,9 @@ void tgShow(int k, int64_t chat, int32_t msgId, const String &scr, const String 
     kbRow(kb, tgB(L("📋 Status", "📋 Стан"), "st"));
     kbRow(kb, tgPrRow());
     kbRow(kb, tgB("🌬 ByPass cond", "b") + "," + tgB(L("❄️ Split ACs", "❄️ Кондиціонери"), "sp"));
-    if (bs.on || wpm.on)
-      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && wpm.on ? "," : "") +
-                (wpm.on ? tgB(L("🔥 Heat pump", "🔥 Тепловий насос"), "hp") : String("")));
+    if (bs.on || tgHpN())
+      kbRow(kb, (bs.on ? tgB(L("💧 Basement", "💧 Підвал"), "bs") : String("")) + (bs.on && tgHpN() ? "," : "") +
+                (tgHpN() ? tgHpBtn() : String("")));
     kbRow(kb, tgB(L("📊 Today", "📊 Сьогодні"), "td") + "," + tgB(L("📅 Week", "📅 Тиждень"), "wk"));
     kbRow(kb, tgB(L("❓ Help", "❓ Довідка"), "help") + "," + tgB(L("🇺🇦 Українська", "🇬🇧 English"), "lg"));
   }
@@ -2394,7 +2497,13 @@ void tgCallback(int k, int64_t chat, int32_t msgId, const String &cbId, const St
           : L("Basement fan on for ", "Вентилятор підвалу увімкнено на ") + String(bs.runMin) + Lc(" min", " хв");
     scr = "bs";
   }
-  else if (d.startsWith("hp:")) { toast = tgHp(d.substring(3), src); scr = "hp"; }
+  else if (d.startsWith("hp:")) {
+    String a = d.substring(3);
+    int hi = 0;
+    if (a.length() > 1 && (a[0] == '0' || a[0] == '1') && a[1] == ':') { hi = a[0] - '0'; a = a.substring(2); }
+    { WpmUse u(hi); toast = tgHp(a, src); }
+    scr = "hp" + String(hi);
+  }
   else if (d.startsWith("sp:")) {
     int c = d.indexOf(':', 3), i = d.substring(3, c < 0 ? d.length() : c).toInt();
     if (i < 0 || i >= SPL_MAX || !splUsed(i)) { toast = L("This AC is not set up any more", "Цей кондиціонер уже не налаштований"); scr = "sp"; }
@@ -3016,7 +3125,7 @@ void minuteTick() {
   lastKey = key;
   if (macc.n && macc.t < key) finishMinute();
   rollup();
-  wpmRollup();
+  for (int i = 0; i < WPM_N; i++) { WpmUse u(i); wpmRollup(); }
   timerTick();
   if (key / 3600 != stoHour) { stoHour = key / 3600; stoGuard(); }   // every hour, and at the first minute with the time
 }
@@ -3627,7 +3736,8 @@ String bsApply(BsCfg b, const char *src) {
   b.from %= 1440; b.to %= 1440;
   if (b.aIn == b.aOut) return "the two sensors need different addresses";
   if (b.aIn == cfg.addr || b.aOut == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
-  if (wpm.on && (b.aIn == wpm.addr || b.aOut == wpm.addr)) return "address " + String(wpm.addr) + " is the heat pump manager";
+  for (const WpmState &w : wpmP)
+    if (w.cfg.on && (b.aIn == w.cfg.addr || b.aOut == w.cfg.addr)) return "address " + String(w.cfg.addr) + " is " + String(w.cfg.name);
   if (b.tHi <= b.tLo) return "the upper temperature must be above the lower one";
   if (b.hrs && b.from == b.to) return "start and end time must differ";
   int s = splOfRelay(BS_RELAY);
@@ -3726,15 +3836,15 @@ bool wpmReadRange(int gi) {
       for (int k = a; k < a + q; k++) {
         if (wpmRead(g.coil, k, 1) == MB_EXCEPTION) {
           abs[k] = true;
-          addLog("WPM: %s %d not available (%s), skipped", g.coil ? "coil" : "R", k, wpmErr.c_str());
+          addLog("%s: %s %d not available (%s), skipped", wpm.name, g.coil ? "coil" : "R", k, wpmErr.c_str());
         }
       }
     } else if (e == MB_EXCEPTION) {
       abs[a] = true;
-      addLog("WPM: %s %d not available (%s), skipped", g.coil ? "coil" : "R", a, wpmErr.c_str());
+      addLog("%s: %s %d not available (%s), skipped", wpm.name, g.coil ? "coil" : "R", a, wpmErr.c_str());
     } else if (e != MB_OK && q > 1 && !(wpmTimeoutLog & (1 << gi))) {
       wpmTimeoutLog |= 1 << gi;
-      addLog("WPM: %s %d-%d: %s (block of %d; try a smaller block size)", g.coil ? "coils" : "R", a, a + q - 1, wpmErr.c_str(), q);
+      addLog("%s: %s %d-%d: %s (block of %d; try a smaller block size)", wpm.name, g.coil ? "coils" : "R", a, a + q - 1, wpmErr.c_str(), q);
     }
     if (gi == 0 && e != MB_OK && e != MB_EXCEPTION) return false;   // probe: stop at once
     a += q;
@@ -3753,17 +3863,17 @@ void wpmPoll() {
     for (int i = 1; i < WPM_NRANGE; i++) if (!WPM_RANGES[i].slow || slow) wpmReadRange(i);
     wpmFails = 0; wpmOkMs = millis();
     if (!wpmLink) {
-      wpmLink = true; addLog("WPM link up: addr %u", wpm.addr);
-      tnClear(TN_HPLINK, "✅ Link to the heat pump manager restored (lost for " + tgDur((millis() - wpmLostMs) / 1000) + ")");
+      wpmLink = true; addLog("%s link up: addr %u", wpm.name, wpm.addr);
+      tnClear(WTN(TN_HPLINK), "✅ " + String(wpm.name) + ": link restored (lost for " + tgDur((millis() - wpmLostMs) / 1000) + ")");
     }
   } else {
     if (wpmFails < 255) wpmFails++;
     if (wpmFails >= 3) {
       wpmForget(); wpmSlowMs = 0;
       if (wpmLink) {
-        wpmLink = false; addLog("WPM link lost: %s", wpmErr.c_str());
+        wpmLink = false; addLog("%s link lost: %s", wpm.name, wpmErr.c_str());
         wpmLostMs = millis(); wpmNtFlt = wpmNtLock = wpmNtPres = -1;
-        if (hpn.evLink) tnAlert(TN_HPLINK, "⚠️ No link to the heat pump manager (" + wpmErr + ")");
+        if (hpn.evLink) tnAlert(WTN(TN_HPLINK), "⚠️ " + String(wpm.name) + ": no link (" + wpmErr + ")");
       }
     }
   }
@@ -3771,11 +3881,18 @@ void wpmPoll() {
   wpmSample(ok);
 }
 
-void wpmTick() {
-  if (!wpm.on || pollNow) return;   // an HRV write wants the bus first
-  if (wpmPollMs && millis() - wpmPollMs < wpm.poll * 1000UL) return;
+// One heat pump per loop pass at most, and at least 3 s after the other one, so the web server never waits for both
+bool wpmTick() {
+  if (!wpm.on || pollNow) return false;   // an HRV write wants the bus first
+  if (wpmPollMs && millis() - wpmPollMs < wpm.poll * 1000UL) return false;
+  const WpmState &o = wpmP[1 - wpmI];
+  if (o.cfg.on && o.pollMs && millis() - o.pollMs < 3000) return false;
   wpmPoll();
   wpmNotify();
+  return true;
+}
+void wpmTickAll() {
+  for (int i = 0; i < WPM_N; i++) { WpmUse u(i); if (wpmTick()) break; }
 }
 
 // Telegram alerts after every poll (texts in English, like all alerts)
@@ -3785,17 +3902,17 @@ void wpmNotify() {
   if (st < 0 || flt < 0) return;
   if (flt != wpmNtFlt) {
     if (flt > 0 && hpn.evFlt) {
-      String l = "🚨 Heat pump fault " + String(flt) + ": " + wpmFltTxt();
-      if (tnOpen[TN_HPFLT]) tnLine(l); else tnAlert(TN_HPFLT, l);
-    } else if (flt == 0 && wpmNtFlt > 0) tnClear(TN_HPFLT, "✅ Heat pump fault " + String(wpmNtFlt) + " cleared");
+      String l = "🚨 " + String(wpm.name) + " fault " + String(flt) + ": " + wpmFltTxt();
+      if (tnOpen[WTN(TN_HPFLT)]) tnLine(l); else tnAlert(WTN(TN_HPFLT), l);
+    } else if (flt == 0 && wpmNtFlt > 0) tnClear(WTN(TN_HPFLT), "✅ " + String(wpm.name) + " fault " + String(wpmNtFlt) + " cleared");
     wpmNtFlt = flt;
   }
   int pres = st >= 12 && st <= 14 ? st : 0;
   if (pres != wpmNtPres) {
     if (pres && hpn.evPres) {
-      String l = "⚠️ Heat pump: " + String(WPM_ST[pres]);
-      if (tnOpen[TN_HPPRES]) tnLine(l); else tnAlert(TN_HPPRES, l);
-    } else if (!pres && wpmNtPres > 0) tnClear(TN_HPPRES, "✅ Heat pump pressure back to normal");
+      String l = "⚠️ " + String(wpm.name) + ": " + String(WPM_ST[pres]);
+      if (tnOpen[WTN(TN_HPPRES)]) tnLine(l); else tnAlert(WTN(TN_HPPRES), l);
+    } else if (!pres && wpmNtPres > 0) tnClear(WTN(TN_HPPRES), "✅ " + String(wpm.name) + ": pressure back to normal");
     wpmNtPres = pres;
   }
   int lock = st == 10 ? max(0, lk) : 0;
@@ -3803,16 +3920,16 @@ void wpmNotify() {
     if (lock) {
       wpmLockMs = millis();
       if (hpn.evLock && (lock != 7 || hpn.evEvu)) {
-        String l = "🔒 Heat pump locked: " + String(wpmName(WPM_LOCK, sizeof WPM_LOCK / sizeof *WPM_LOCK, lock));
-        if (tnOpen[TN_HPLOCK]) tnLine(l); else tnAlert(TN_HPLOCK, l);
+        String l = "🔒 " + String(wpm.name) + " locked: " + String(wpmName(WPM_LOCK, sizeof WPM_LOCK / sizeof *WPM_LOCK, lock));
+        if (tnOpen[WTN(TN_HPLOCK)]) tnLine(l); else tnAlert(WTN(TN_HPLOCK), l);
       }
-    } else if (wpmNtLock > 0) tnClear(TN_HPLOCK, "🔓 Heat pump lock ended after " + tgDur((millis() - wpmLockMs) / 1000));
+    } else if (wpmNtLock > 0) tnClear(WTN(TN_HPLOCK), "🔓 " + String(wpm.name) + " lock ended after " + tgDur((millis() - wpmLockMs) / 1000));
     wpmNtLock = lock;
   }
   int n = 0;
   for (int i = 0; i < min(wpmStartN, 24); i++) if (millis() - wpmStarts[i] < 3600000UL) n++;
-  if (n > hpn.cycN) { if (hpn.evCyc && !tnOpen[TN_HPCYC]) tnAlert(TN_HPCYC, "♻️ Heat pump short-cycling: " + String(n) + " compressor starts in the last hour (limit " + String(hpn.cycN) + ")"); }
-  else if (n <= hpn.cycN / 2) tnClear(TN_HPCYC, "✅ Heat pump starts back to " + String(n) + " in the last hour");
+  if (n > hpn.cycN) { if (hpn.evCyc && !tnOpen[WTN(TN_HPCYC)]) tnAlert(WTN(TN_HPCYC), "♻️ " + String(wpm.name) + " short-cycling: " + String(n) + " compressor starts in the last hour (limit " + String(hpn.cycN) + ")"); }
+  else if (n <= hpn.cycN / 2) tnClear(WTN(TN_HPCYC), "✅ " + String(wpm.name) + " starts back to " + String(n) + " in the last hour");
 }
 
 // Checks and stores new settings. Returns an error text, empty when saved.
@@ -3827,6 +3944,12 @@ String wpmApply(WpmCfg w, const char *src) {
   if (w.addr < 1 || w.addr > 247) return "address must be 1..247";
   if (w.addr == cfg.addr) return "address " + String(cfg.addr) + " is the HRV unit";
   if (bs.on && (w.addr == bs.aIn || w.addr == bs.aOut)) return "address " + String(w.addr) + " is a basement sensor";
+  const WpmCfg &oc = wpmP[1 - wpmI].cfg;
+  if ((w.on || oc.on) && w.addr == oc.addr) return "address " + String(w.addr) + " is " + String(oc.name);
+  w.name[sizeof w.name - 1] = 0;
+  String nm = w.name; nm.trim();
+  if (!nm.length()) return "name: 1–15 characters";
+  strlcpy(w.name, nm.c_str(), sizeof w.name);
   if (w.flow != wpm.flow || w.kw != wpm.kw) wpmTdMs = 0;
   bool reset = w.on != wpm.on || w.addr != wpm.addr || w.fc != wpm.fc || w.ofs != wpm.ofs || w.blk != wpm.blk;
   wpm = w;
@@ -3835,7 +3958,8 @@ String wpmApply(WpmCfg w, const char *src) {
     wpmForget(); memset(wpmRAbs, 0, sizeof wpmRAbs); memset(wpmCAbs, 0, sizeof wpmCAbs);
     wpmLink = false; wpmFails = 0; wpmPollMs = wpmSlowMs = 0; wpmTimeoutLog = 0; wpmErr = "not read yet";
   }
-  addLog("%s: heat pump manager saved (%s, addr %u, FC%u, offset %d, block %u)", src, wpm.on ? "enabled" : "disabled",
+  wpmDirsUpdate();
+  addLog("%s: %s saved (%s, addr %u, FC%u, offset %d, block %u)", src, wpm.name, wpm.on ? "enabled" : "disabled",
          wpm.addr, wpm.fc, wpm.ofs, wpm.blk);
   return "";
 }
@@ -3843,7 +3967,7 @@ String wpmApply(WpmCfg w, const char *src) {
 // ---- heat pump control (#10 phase 3): every write goes through wpmWrite()
 // One register with FC06 (the WPM has no FC16), then read back. Returns an error text, empty when the value is in.
 String wpmWrite(int reg, uint16_t raw) {
-  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  if (!wpm.on || !wpmLink) return "no link to " + String(wpm.name);
   int a = reg + wpm.ofs;
   if (a < 0) return "bad register";
   MbSnap sn = mbSnap();
@@ -3871,7 +3995,7 @@ float wpmSetDec(const WpmSet &s, uint16_t raw) {   // register value -> shown va
 // scale or the address offset is not what we think, and a write would put nonsense in.
 String wpmSetOne(const WpmSet &s, float v, const char *src) {
   if (isnan(v) || v < s.lo || v > s.hi) return String(s.name) + ": out of range " + String(s.lo, s.kind == 2 ? 1 : 0) + "…" + String(s.hi, s.kind == 2 ? 1 : 0);
-  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  if (!wpm.on || !wpmLink) return "no link to " + String(wpm.name);
   if (!wpmROk[s.reg]) {   // settings are read every 5 min: read this one now
     MbSnap sn = mbSnap();
     if (wpmRead(false, s.reg, 1) != MB_OK) { mbRestore(sn); return String(s.name) + ": cannot read R" + String(s.reg) + " (" + wpmErr + ")"; }
@@ -3884,16 +4008,16 @@ String wpmSetOne(const WpmSet &s, float v, const char *src) {
            " - check the address offset and the scale settings, nothing written";
   uint16_t raw = s.kind == 1 ? (uint16_t)(lroundf(v) + 19) : s.kind == 2 ? (uint16_t)(int16_t)lroundf(v * (wpm.ds ? 10 : 1)) : (uint16_t)(int16_t)lroundf(v);
   String e = wpmWrite(s.reg, raw);
-  if (e.length()) { addLog("%s: WPM %s not set: %s", src, s.name, e.c_str()); return String(s.name) + ": " + e; }
-  if (s.reg == 134) addLog("%s: WPM operating mode set to %s", src, WPM_MODE[(int)lroundf(v)]);
-  else addLog("%s: WPM %s (R%d) set to %s", src, s.name, s.reg, String(v, s.kind == 2 ? 1 : 0).c_str());
+  if (e.length()) { addLog("%s: %s %s not set: %s", src, wpm.name, s.name, e.c_str()); return String(s.name) + ": " + e; }
+  if (s.reg == 134) addLog("%s: %s operating mode set to %s", src, wpm.name, WPM_MODE[(int)lroundf(v)]);
+  else addLog("%s: %s %s (R%d) set to %s", src, wpm.name, s.name, s.reg, String(v, s.kind == 2 ? 1 : 0).c_str());
   return "";
 }
 
 // Hot water stop = a hot water block (time function 7) over the whole day, every day. The WPM's block (193..207) is
 // saved first (once: a second Stop does not overwrite it with our own block) and written back on Resume.
 String wpmDhwSet(bool stop, const char *src) {
-  if (!wpm.on || !wpmLink) return "no link to the heat pump manager";
+  if (!wpm.on || !wpmLink) return "no link to " + String(wpm.name);
   String e = wpmWrite(192, 7);   // select time function 7 (hot water block)
   if (e.length()) return e;
   if (stop) {
@@ -3912,23 +4036,23 @@ String wpmDhwSet(bool stop, const char *src) {
     const uint16_t blk[][2] = {{193, 0}, {194, 0}, {195, 23}, {196, 59}, {201, 2}, {202, 2}, {203, 2}, {204, 2}, {205, 2}, {206, 2}, {207, 2}};
     for (auto &b : blk) {
       e = wpmWrite(b[0], b[1]);
-      if (e.length()) { addLog("%s: WPM hot water stop failed: %s", src, e.c_str()); return e; }
+      if (e.length()) { addLog("%s: %s hot water stop failed: %s", src, wpm.name, e.c_str()); return e; }
     }
-    addLog("%s: WPM hot water stopped (block 00:00-23:59 every day, old block saved)", src);
+    addLog("%s: %s hot water stopped (block 00:00-23:59 every day, old block saved)", src, wpm.name);
   } else {
     if (wpmDhw.valid) {
       for (int i = 0; i < 15; i++) {
         e = wpmWrite(193 + i, wpmDhw.v[i]);
-        if (e.length()) { addLog("%s: WPM hot water resume failed: %s", src, e.c_str()); return e; }
+        if (e.length()) { addLog("%s: %s hot water resume failed: %s", src, wpm.name, e.c_str()); return e; }
       }
       wpmDhw.valid = 0; saveWpmDhw();
-      addLog("%s: WPM hot water resumed (saved block written back)", src);
+      addLog("%s: %s hot water resumed (saved block written back)", src, wpm.name);
     } else {
       for (int r = 201; r <= 207; r++) {
         e = wpmWrite(r, 1);
-        if (e.length()) { addLog("%s: WPM hot water resume failed: %s", src, e.c_str()); return e; }
+        if (e.length()) { addLog("%s: %s hot water resume failed: %s", src, wpm.name, e.c_str()); return e; }
       }
-      addLog("%s: WPM hot water resumed (no saved block: block off on all days)", src);
+      addLog("%s: %s hot water resumed (no saved block: block off on all days)", src, wpm.name);
     }
   }
   wpmPollMs = 0;   // read coil 125 (block active) again soon
@@ -3936,11 +4060,13 @@ String wpmDhwSet(bool stop, const char *src) {
 }
 
 // ---- heat pump history (wpm partition)
-void pathWpm(char *b, char dir, uint32_t t) {   // dir m (YYYYMMDD), h / e (YYYYMM), d (YYYY)
+// dir m (YYYYMMDD), h / e (YYYYMM), d (YYYY); in the current pump's folders (/m... or /2m...)
+void pathWpm(char *b, char dir, uint32_t t) {
   struct tm tm; localTm(t, tm);
-  if (dir == 'm') sprintf(b, "/m/%04d%02d%02d.bin", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-  else if (dir == 'd') sprintf(b, "/d/%04d.bin", tm.tm_year + 1900);
-  else sprintf(b, "/%c/%04d%02d.bin", dir, tm.tm_year + 1900, tm.tm_mon + 1);
+  const char *px = wpmI ? "/2" : "/";
+  if (dir == 'm') sprintf(b, "%sm/%04d%02d%02d.bin", px, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+  else if (dir == 'd') sprintf(b, "%sd/%04d.bin", px, tm.tm_year + 1900);
+  else sprintf(b, "%s%c/%04d%02d.bin", px, dir, tm.tm_year + 1900, tm.tm_mon + 1);
 }
 bool wpmCompOn() { return wpmCoil(80) == 1 || wpmCoil(81) == 1; }
 bool wpmIsDhw(int st) { return st == 4 || st == 7; }
@@ -3975,7 +4101,7 @@ void wpmEvent(int st, int flt, int lock) {
   if (!FW.ok || !timeValid()) return;
   uint32_t now = nowT(), d = dayStartOf(now);
   if (d != wpmEvDay) { wpmEvDay = d; wpmEvN = 0; }
-  if (++wpmEvN > 200) { if (wpmEvN == 201) addLog("WPM: more than 200 state changes today, the rest is not logged"); return; }
+  if (++wpmEvN > 200) { if (wpmEvN == 201) addLog("%s: more than 200 state changes today, the rest is not logged", wpm.name); return; }
   WpmEv e = {now, (uint8_t)st, (uint8_t)max(0, flt), (uint8_t)max(0, lock), 0};
   char p[24]; pathWpm(p, 'e', now);
   appendRec(FW, p, &e, sizeof e);
@@ -4102,8 +4228,8 @@ void wpmRollup() {
   if (wpmAcc.t && wpmAcc.t < key) wpmFinishMin();   // a minute without polls (link lost)
   if (!wpmHistInit) {
     wpmHistInit = true;
-    wpmLastHour = lastRecT(FW, "/h", sizeof(WpmHour));
-    wpmLastDay = lastRecT(FW, "/d", sizeof(WpmDay));
+    wpmLastHour = lastRecT(FW, WPM_DIRN[wpmI][1], sizeof(WpmHour));
+    wpmLastDay = lastRecT(FW, WPM_DIRN[wpmI][2], sizeof(WpmDay));
   }
   char p[24];
   uint32_t h = wpmLastHour ? wpmLastHour + 3600 : curH - 8 * 86400UL;
@@ -4152,9 +4278,9 @@ void wpmTodayCalc() {
 
 void wpmClear() {
   wpmBufN = 0; memset(&wpmAcc, 0, sizeof wpmAcc);
-  for (const char *d : {"/m", "/h", "/d", "/e"}) rmFiles(FW, d);
+  for (const char *d : WPM_DIRN[wpmI]) rmFiles(FW, d);
   wpmLastHour = wpmLastDay = 0; wpmHistInit = true; wpmTdMs = 0; wpmEvN = 0;
-  addLog("Heat pump history cleared by user");
+  addLog("%s history cleared by user", wpm.name);
 }
 
 // ============================================================ polling
@@ -4278,11 +4404,17 @@ void handleState() {
   j += ",\"prev\":{\"on\":"; j += prs.pOn; j += ",\"s\":"; j += prs.pS; j += ",\"e\":"; j += prs.pE;
   j += "}}";
   // heat pump manager, for the header pill: on, link, s since the last answer, status (+ text), fault, compressor
-  j += ",\"wpm\":{\"on\":"; j += wpm.on; j += ",\"ok\":"; j += wpmLink ? "true" : "false";
-  j += ",\"ago\":"; j += wpmOkMs ? (long)((millis() - wpmOkMs) / 1000) : -1L;
-  j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"st\":"; { int v = wpmReg(14); if (v < 0) j += "null"; else j += v; }
-  j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += "\",\"flt\":"; j += max(0, wpmReg(13)); j += ",\"comp\":"; j += wpmCompOn() ? 1 : 0;
-  j += "}}";
+  j += ",\"wpm\":[";   // one entry per heat pump (header pills)
+  for (int i = 0; i < WPM_N; i++) {
+    WpmUse u(i);
+    if (i) j += ',';
+    j += "{\"hp\":"; j += i; j += ",\"name\":\""; j += jsonEsc(wpm.name); j += "\",\"on\":"; j += wpm.on; j += ",\"ok\":"; j += wpmLink ? "true" : "false";
+    j += ",\"ago\":"; j += wpmOkMs ? (long)((millis() - wpmOkMs) / 1000) : -1L;
+    j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"st\":"; { int v = wpmReg(14); if (v < 0) j += "null"; else j += v; }
+    j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += "\",\"flt\":"; j += max(0, wpmReg(13)); j += ",\"comp\":"; j += wpmCompOn() ? 1 : 0;
+    j += '}';
+  }
+  j += "]}";
   sendJson(j);
 }
 
@@ -4864,9 +4996,11 @@ void handleConfigSet() {
     addLog("Debug channel %s: %s (%s)", op == "add" ? "added" : "saved", c.name, DBG_SRC[src]);
     sendOk();
     return;
-  } else if (sec == "wpm") {       // own key "wpm", not in cfg; only the fields it gets
+  } else if (sec == "wpm") {       // own key "wpm" / "wpm2", not in cfg; only the fields it gets; hp=0|1
+    WpmUse u(wpmArg());
     auto num = [](const char *k, int d) { return server.hasArg(k) && server.arg(k).length() ? (int)server.arg(k).toInt() : d; };
     WpmCfg w = wpm;
+    if (server.hasArg("name")) { String n = server.arg("name"); n.trim(); if (!n.length() || n.length() >= sizeof w.name) { sendErr("name: 1–15 characters"); return; } strlcpy(w.name, n.c_str(), sizeof w.name); }
     w.on = num("on", w.on) ? 1 : 0; w.addr = constrain(num("addr", w.addr), 0, 255); w.fc = num("fc", w.fc);
     w.ofs = num("ofs", w.ofs); w.ts = num("ts", w.ts); w.blk = constrain(num("blk", w.blk), 1, 20);
     w.poll = constrain(num("poll", w.poll), 5, 120);
@@ -5597,18 +5731,21 @@ void handleBsHist() {
 // ============================================================ web: heat pump manager
 // GET /api/wpm: link, decoded live values (null = not read), settings, and the raw registers / coils read
 // ("r" / "c": [number, value] pairs) for commissioning.
+int wpmArg() { return server.arg("hp").toInt() == 1 ? 1 : 0; }   // hp=0 House HP (default), 1 Garage HP
+
 void handleWpmGet() {
+  WpmUse u(wpmArg());
   String j; j.reserve(4500);
   auto ago = [](uint32_t t) { return t ? (long)((millis() - t) / 1000) : -1L; };
   auto key = [&](const char *k) { if (j[j.length() - 1] != '{') j += ','; j += '"'; j += k; j += "\":"; };
   auto iv = [&](const char *k, int v) { key(k); if (v < 0) j += "null"; else j += v; };
   auto tv = [&](const char *k, int r) { key(k); jNum(j, wpmTemp(r), 1); };
-  j += "{\"on\":"; j += wpm.on;
+  j += "{\"hp\":"; j += wpmI; j += ",\"name\":\""; j += jsonEsc(wpm.name); j += "\",\"on\":"; j += wpm.on;
   j += ",\"link\":{\"ok\":"; j += wpmLink ? "true" : "false";
   j += ",\"ago\":"; j += ago(wpmOkMs); j += ",\"okc\":"; j += wpmOkCnt; j += ",\"errc\":"; j += wpmErrCnt;
   j += ",\"err\":\""; j += jsonEsc(wpmErr); j += "\",\"errAgo\":"; j += ago(wpmErrMs);
   j += ",\"slowAgo\":"; j += ago(wpmSlowMs); j += '}';
-  j += ",\"cfg\":{\"on\":"; j += wpm.on; j += ",\"addr\":"; j += wpm.addr; j += ",\"fc\":"; j += wpm.fc;
+  j += ",\"cfg\":{\"on\":"; j += wpm.on; j += ",\"name\":\""; j += jsonEsc(wpm.name); j += "\",\"addr\":"; j += wpm.addr; j += ",\"fc\":"; j += wpm.fc;
   j += ",\"ofs\":"; j += wpm.ofs; j += ",\"ts\":"; j += wpm.ts; j += ",\"blk\":"; j += wpm.blk; j += ",\"poll\":"; j += wpm.poll;
   j += ",\"flow\":"; jNum(j, wpm.flow, 1); j += ",\"kw\":"; jNum(j, wpm.kw, 1); j += ",\"ds\":"; j += wpm.ds; j += '}';
   iv("st", wpmReg(14)); j += ",\"stn\":\""; j += jsonEsc(wpmStTxt()); j += '"';
@@ -5675,6 +5812,7 @@ void handleWpmGet() {
 // POST /api/wpm/set with any of the WPM_SETS keys (party, vac, mode, shift, fix, end, hyst, dhwT, dhwH), written in
 // table order. Returns ok (all written), res [{k, ok, err}] and err (the failed ones joined).
 void handleWpmSet() {
+  WpmUse u(wpmArg());
   String j = "{\"res\":[", errs;
   bool all = true, first = true;
   for (const WpmSet &st : WPM_SETS) {
@@ -5696,6 +5834,7 @@ void handleWpmSet() {
 //   days [t, compressor s, starts, max starts / h, outdoor avg, min, max (x10), heating s, hot water s, ≈ heat Wh, ≈ el Wh, recorded s];
 //   ev [start, end (null = still on), 0 lock / 1 fault, code, text], newest first, at most 50
 void handleWpmHist() {
+  WpmUse u(wpmArg());
   if (!timeValid()) { sendErr("time not synced yet"); return; }
   if (!FW.ok) { sendErr("heat pump flash partition not available"); return; }
   String r = server.arg("range");
@@ -5709,7 +5848,7 @@ void handleWpmHist() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "application/json", "");
   String c; c.reserve(2200);
-  c = "{\"range\":\""; c += r; c += "\",\"t0\":"; c += t0; c += ",\"t1\":"; c += t1; c += ",\"step\":"; c += step;
+  c = "{\"hp\":"; c += wpmI; c += ",\"range\":\""; c += r; c += "\",\"t0\":"; c += t0; c += ",\"t1\":"; c += t1; c += ",\"step\":"; c += step;
   c += ",\"now\":"; c += now; c += ",\"pts\":[";
   auto chunk = [&]() { if (c.length() > 2000) { server.sendContent(c); c = ""; } };
   struct Slot { uint32_t t, comp, starts, heat, dhw, lock, rec, wh; double ts[WPM_NT]; uint32_t tn[WPM_NT]; bool any; } cur;
@@ -5866,7 +6005,7 @@ void setup() {
   FM.ok = fsOk;
   // Heat pump history: own partition "wpm" (partitions.csv), formatted on the first mount
   FW.ok = wpmLfs.begin(true, "/wpmfs", 5, "wpm");
-  if (FW.ok) { for (const char *d : {"/m", "/h", "/d", "/e"}) if (!wpmLfs.exists(d)) wpmLfs.mkdir(d); }
+  if (FW.ok) { for (auto &dn : WPM_DIRN) for (const char *d : dn) if (!wpmLfs.exists(d)) wpmLfs.mkdir(d); }
   else Serial.println("WARNING: wpm partition not available (old partition table?), no heat pump history.");
   if (fsOk) {
     const char *dirs[] = {"/m", "/h", "/d", "/ir", "/dbm", "/dbh", "/dbe", "/bsm", "/bsd"};
@@ -5931,8 +6070,8 @@ void setup() {
   server.on("/api/wpm", HTTP_GET, handleWpmGet);
   server.on("/api/wpm/hist", HTTP_GET, handleWpmHist);
   server.on("/api/wpm/set", HTTP_POST, handleWpmSet);
-  server.on("/api/wpm/dhw", HTTP_POST, [] { String e = wpmDhwSet(server.arg("stop").toInt() != 0, "Web"); if (e.length()) sendErr(e); else sendOk(); });
-  server.on("/api/wpm/clear", HTTP_POST, [] { if (!FW.ok) { sendErr("heat pump flash not available"); return; } wpmClear(); sendOk(); });
+  server.on("/api/wpm/dhw", HTTP_POST, [] { WpmUse u(wpmArg()); String e = wpmDhwSet(server.arg("stop").toInt() != 0, "Web"); if (e.length()) sendErr(e); else sendOk(); });
+  server.on("/api/wpm/clear", HTTP_POST, [] { WpmUse u(wpmArg()); if (!FW.ok) { sendErr("heat pump flash not available"); return; } wpmClear(); sendOk(); });
   server.on("/api/bs", HTTP_GET, handleBsGet);
   server.on("/api/bs/mode", HTTP_POST, handleBsMode);
   server.on("/api/bs/hist", HTTP_GET, handleBsHist);
@@ -5959,7 +6098,7 @@ void loop() {
   splTick();
   dbgTick();
   bsTick();
-  wpmTick();
+  wpmTickAll();
   tgTick();
   tnTick();
   saveDesiredIfDirty();

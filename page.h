@@ -146,7 +146,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
   <div><h1>CH-HRV3.5KDC — Ventilation</h1><div class="sub" id="hdrSub">HKL-EA8 · Modbus RTU</div></div>
   <span class="pill"><span class="dot bad" id="linkDot"></span><span id="linkTxt">connecting…</span></span>
   <span class="pill" id="hdrState">—</span>
-  <span class="pill" id="hpPill" style="display:none;cursor:pointer" title="Heat pump manager (WPM) · opens the Heat pump tab" onclick="show('hp')"><span class="dot bad" id="hpDot"></span><span id="hpPillTxt"></span></span>
+  <span class="pill" id="hpPill0" style="display:none;cursor:pointer" title="Heat pump manager (WPM) · opens the Heat pump tab" onclick="hpOpen(0)"><span class="dot bad" id="hpDot0"></span><span id="hpPillTxt0"></span></span>
+  <span class="pill" id="hpPill1" style="display:none;cursor:pointer" title="Heat pump manager (WPM) · opens the Heat pump tab" onclick="hpOpen(1)"><span class="dot bad" id="hpDot1"></span><span id="hpPillTxt1"></span></span>
   <span class="pill" id="hdrTime">—</span>
   <span class="sp"></span>
   <a href="#" onclick="show('manual');return false">Manual</a>
@@ -533,6 +534,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
 
 <!-- ================= HEAT PUMP ================= -->
 <section class="tab" id="hp">
+  <div class="row" style="margin-top:0;margin-bottom:12px"><div class="seg" id="hpSel"><button data-i="0" class="on">House HP</button><button data-i="1">Garage HP</button></div>
+    <span class="mut" id="hpSelNote"></span></div>
   <div class="note warn" id="hpMsgTop" style="display:none"></div>
   <div class="note err" id="hpFault" style="display:none"></div>
   <div class="temps c5" id="hpTemps"></div>
@@ -656,8 +659,9 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     </div>
     <div class="card">
       <h3>Connection <span class="reg">RS485</span></h3>
-      <div class="row"><label class="switch"><input type="checkbox" id="hpOn"><span class="slider"></span></label> <b>Read the heat pump manager</b></div>
+      <div class="row"><label class="switch"><input type="checkbox" id="hpOn"><span class="slider"></span></label> <b>Read this heat pump manager</b></div>
       <table style="margin-top:8px">
+        <tr><td>Name</td><td><input type="text" id="hpName" maxlength="15" style="width:150px"></td></tr>
         <tr><td>Modbus address</td><td><input type="number" id="hpAddr" min="1" max="247"></td></tr>
         <tr><td>Read registers with</td><td><select id="hpFc"><option value="3">FC03 holding registers</option><option value="4">FC04 input registers</option></select></td></tr>
         <tr><td>Address offset</td><td><select id="hpOfs"><option value="0">0 (number = address)</option><option value="-1">−1 (number − 1)</option></select></td></tr>
@@ -668,7 +672,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
       </table>
       <div id="hpLinkTbl" style="margin-top:8px"></div>
       <div class="note" style="margin-bottom:0">Dimplex WPM (Carel pCO2, software H) with the LWPM 410 card, on the same A/B pair as the HRV.
-        On the WPM: Menu + Enter → Modem: protocol Modbus, this address, 4800 baud. The address must differ from the HRV (14) and the basement sensors.
+        On the WPM: Menu + Enter → Modem: protocol Modbus, this address, 4800 baud. The address must differ from the HRV (14), the other heat pump and the basement sensors.
+        With both heat pumps read, each keeps minute records for 4 days and hour records for 6 months (instead of 8 days and 12 months), so both fit in the heat pump flash; day records stay 5 years.
         Offset, temperature format and block size are settled once at commissioning (compare with the WPM display).</div>
       <div class="row"><button class="btn pri" onclick="saveHp()">Save</button></div>
     </div>
@@ -677,8 +682,8 @@ details summary{cursor:pointer;color:var(--mut);font-size:13px;margin-top:8px}
     <h3>Registers read <span class="mut" style="text-transform:none;letter-spacing:0" id="hpRawSub"></span></h3>
     <details><summary>Show all values (for commissioning)</summary><div id="hpRaw" style="margin-top:8px"></div></details>
   </div>
-  <div class="mut" style="margin-top:8px">History: minutes (8 days), hours (12 months), days (5 years) and a log of state and fault changes (3 months),
-    on a flash partition of their own; written while the WPM answers and the controller knows the time. Shaded columns show when the compressor ran.
+  <div class="mut" style="margin-top:8px">History per heat pump: minutes (8 days; 4 days while both heat pumps are read), hours (12 months; 6 months while both are read), days (5 years)
+    and a log of state and fault changes (3 months), on a flash partition of their own; written while the WPM answers and the controller knows the time. Shaded columns show when the compressor ran.
 </div>
 </section>
 
@@ -945,8 +950,9 @@ curl -X POST http://192.168.1.200/api/raw -d slave=3 -d op=r3 -d reg=27 -d cnt=1
       <tr><td><code>POST /api/history/clear</code> <span class="flag warn">writes</span></td><td></td><td>Delete the HRV history</td></tr>
       <tr><td><code>POST /api/filter/reset</code></td><td></td><td>Filter replaced: count the running hours from zero</td></tr>
     </table></details>
-    <details><summary><b>Heat pump (WPM)</b></summary><table>
+    <details><summary><b>Heat pumps (WPM)</b></summary><table>
       <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
+      <tr><td colspan="3" class="mut">Every request below takes <code>hp</code> 0 = House HP (default) or 1 = Garage HP. <code>/api/state</code> → <code>wpm</code> is a list with one entry per heat pump.</td></tr>
       <tr><td><code>GET /api/wpm</code></td><td></td><td>Link, status, fault, temperatures <code>t</code>, outputs <code>o</code> / inputs <code>i</code> (1 / 0 / null), run hours, today's totals, control values <code>ctl</code>, settings, and every register / coil read (<code>r</code> / <code>c</code>)</td></tr>
       <tr><td><code>GET /api/wpm/hist</code></td><td><code>range</code> today | yday | week | month</td><td>Charts, statistics per day, faults and locks</td></tr>
       <tr><td><code>POST /api/wpm/set</code> <span class="flag warn">writes</span></td><td>any of <code>mode</code> 0 summer · 1 auto · 2 vacation · 3 party · 4 2nd heat generator, <code>vac</code> days, <code>party</code> hours,
@@ -974,7 +980,7 @@ curl -X POST http://192.168.1.200/api/raw -d slave=3 -d op=r3 -d reg=27 -d cnt=1
     <details><summary><b>Settings, Telegram, Debug, storage</b></summary><table>
       <tr><th>Request</th><th>Parameters</th><th>What it does</th></tr>
       <tr><td><code>GET /api/config</code></td><td></td><td>All settings, grouped like the sections below (the Telegram token is masked, the web password is never sent)</td></tr>
-      <tr><td><code>POST /api/config</code></td><td><code>section</code> link | rst | rules | tmr | en | ac | pr | tg | dbg | bs | wpm | auth, plus its fields</td><td>Save one section, with the same fields the Save button of that tab sends. <code>bs</code> and <code>wpm</code> take only the fields given. <code>auth</code>: <code>on</code>, <code>user</code>, <code>pass</code> (empty = keep); GET returns only <code>on</code>, <code>user</code> and <code>set</code></td></tr>
+      <tr><td><code>POST /api/config</code></td><td><code>section</code> link | rst | rules | tmr | en | ac | pr | tg | dbg | bs | wpm | auth, plus its fields</td><td>Save one section, with the same fields the Save button of that tab sends. <code>bs</code> and <code>wpm</code> take only the fields given; <code>wpm</code> also takes <code>hp</code> 0 / 1 and <code>name</code>. <code>auth</code>: <code>on</code>, <code>user</code>, <code>pass</code> (empty = keep); GET returns only <code>on</code>, <code>user</code> and <code>set</code></td></tr>
       <tr><td><code>POST /api/raw</code> <span class="flag warn">writes</span> with w…</td><td><code>slave</code> (default the HRV), <code>op</code> r1 | r2 | r3 | r4 | w5 | w6 | w16, <code>reg</code>, <code>cnt</code> / <code>val</code> / <code>vals</code>=a,b,c</td><td>Raw Modbus: read coils / inputs / registers, write a coil / register(s); returns the bytes sent and received</td></tr>
       <tr><td><code>GET /api/log</code></td><td></td><td>The last 60 log lines</td></tr>
       <tr><td><code>GET /api/tg</code> · <code>POST /api/tg/test</code></td><td></td><td>Telegram bot state / send a test message</td></tr>
@@ -1065,20 +1071,22 @@ function show(t){if(!$(t))t='dash';TAB=t;history.replaceState(null,'','#'+t);doc
 $('nav').onclick=e=>{if(e.target.dataset.t)show(e.target.dataset.t)};
 
 // ---------- polling ----------
+async function poll1(){const j=await get('/api/state');if(j&&j.r){S=j;R=j.r;renderAll()}}
 async function poll(){
   const j=await get('/api/state');
   if(j&&j.r){S=j;R=j.r;renderAll()}
-  else{$('linkDot').className='dot bad';$('linkTxt').textContent='controller not reachable';$('hpPill').style.display='none'}
+  else{$('linkDot').className='dot bad';$('linkTxt').textContent='controller not reachable';$('hpPill0').style.display=$('hpPill1').style.display='none'}
   setTimeout(poll,2000)}
 function renderAll(){
   const L=S.link;
   $('linkDot').className='dot'+(L.ok?'':' bad');
   $('linkTxt').textContent=L.ok?`HRV link OK · polled ${L.ago<=1?'just now':L.ago+' s ago'}`:`HRV no link · ${L.err}`;
-  // heat pump manager: shown while it is read; amber dot with a fault, red without a link
-  const W=S.wpm||{};$('hpPill').style.display=W.on?'':'none';
-  if(W.on){$('hpDot').className='dot'+(!W.ok?' bad':W.flt?' warn':'');
-    $('hpPillTxt').textContent=!W.ok?`Heat pump no link · ${W.err}`:
-      `Heat pump${W.flt?' ⚠ fault '+W.flt:''} · ${W.stn||'—'}${W.comp?' · 🌀':''} · ${W.ago<=1?'just now':W.ago+' s ago'}`}
+  // heat pump managers: a pill for each one that is read; amber dot with a fault, red without a link
+  (S.wpm||[]).forEach((W,i)=>{if(i>1)return;$('hpPill'+i).style.display=W.on?'':'none';
+    if(W.on){$('hpDot'+i).className='dot'+(!W.ok?' bad':W.flt?' warn':'');
+      $('hpPillTxt'+i).textContent=!W.ok?`${W.name} no link · ${W.err}`:
+        `${W.name}${W.flt?' ⚠ fault '+W.flt:''} · ${W.stn||'—'}${W.comp?' · 🌀':''} · ${W.ago<=1?'just now':W.ago+' s ago'}`}});
+  hpSelRender();
   $('hdrSub').textContent=`HKL-EA8 · Modbus RTU addr ${L.addr} · ${L.baud} ${L.fmt}`;
   $('hdrState').textContent=R[9]==null?'Unit —':`Unit ${unitOn()?'ON':'OFF'} · S${lvl(R[10])} / E${lvl(R[11])}`;
   $('hdrTime').textContent=S.tv?new Date(S.t*1000).toLocaleString('en-GB',{weekday:'short',hour:'2-digit',minute:'2-digit'}):'time not synced';
@@ -1930,7 +1938,17 @@ setInterval(()=>{if(TAB=='bsmt'&&!document.hidden)loadBs(false)},60000);   // ke
 // /api/wpm/hist: pts [t, outdoor, flow, return, return setpoint, hot water, brine out (x10), compressor s, starts, heating s,
 //   hot water s, lock / fault s, recorded s, ≈ heat Wh]; days [t, compressor s, starts, max starts / h, outdoor avg, min, max (x10),
 //   heating s, hot water s, ≈ heat Wh, ≈ el Wh, recorded s]; ev [start, end (null = still on), 0 lock / 1 fault, code, text]
-const HP={range:'today',data:null,live:null};
+const HP={i:0,range:'today',data:null,live:null};
+const hpName=i=>(S&&S.wpm&&S.wpm[i]&&S.wpm[i].name)||['House HP','Garage HP'][i];
+const hpQ=(q={})=>({...q,hp:HP.i});   // every heat pump request names the pump
+function hpSelRender(){[...$('hpSel').children].forEach((b,i)=>{const W=S&&S.wpm&&S.wpm[i];
+  b.innerHTML=`${W&&W.on?`<span class="dot${!W.ok?' bad':W.flt?' warn':''}" style="display:inline-block;margin-right:6px"></span>`:''}${esc(hpName(i))}`;
+  b.classList.toggle('on',i==HP.i)});
+  const o=S&&S.wpm&&S.wpm[1-HP.i];$('hpSelNote').textContent=o&&!o.on?`${hpName(1-HP.i)} is not read (switch it on under its Connection)`:''}
+function hpPick(i){if(i==HP.i)return;HP.i=i;HP.live=HP.data=null;
+  for(const id of HP_CTL_IN){$(id).value='';$(id).dataset.v='';$(id).classList.remove('changed')}
+  hpSelRender();loadHp()}
+function hpOpen(i){HP.i=i;HP.live=HP.data=null;hpSelRender();show('hp')}
 const HP_C={out:'var(--series-1)',flow:'var(--series-2)',ret:'var(--series-3)',dhw:'var(--series-4)',comp:'#1f78c8'};
 const HP_MODE=['Summer (heating off)','Auto (winter)','Vacation','Party','2nd heat generator','Cooling'];
 const HP_OP=[{name:'Heating',color:'#eb6834'},{name:'Hot water',color:'#2a78d6'},{name:'Lock / fault',color:'#eda100'},{name:'Compressor off',color:'#e6e5e1'}];
@@ -1944,18 +1962,20 @@ const hpF=(v,d=1)=>v==null?'--':v.toFixed(d);
 const hpKwh=wh=>wh==null?'—':'≈ '+(wh/1000).toFixed(wh<10000?1:0)+' kWh';
 const hpCop=(h,e)=>h==null||!e?'—':'≈ '+(h/e).toFixed(1);
 const hpEst=()=>HP.live&&HP.live.cfg.flow>0;
-async function loadHp(fill=true){const [l,h]=await Promise.all([get('/api/wpm'),get('/api/wpm/hist',{range:HP.range})]);
+async function loadHp(fill=true){const i=HP.i,[l,h]=await Promise.all([get('/api/wpm',hpQ()),get('/api/wpm/hist',hpQ({range:HP.range}))]);
+  if(i!=HP.i)return;   // switched to the other pump meanwhile
   if(l&&l.cfg){HP.live=l;renderHpLive();if(fill)fillHpCfg()}
   HP.data=h&&h.pts?h:null;$('hpMsg').style.display=HP.data?'none':'block';
   if(!HP.data)$('hpMsg').textContent='History not available: '+(h&&h.err||'error')+'. It is recorded only while the WPM answers and the controller knows the time (NTP).';
   renderHpCharts();loadHpStore()}
-async function loadHpLive(){const l=await get('/api/wpm');if(l&&l.cfg){HP.live=l;renderHpLive()}}
-async function loadHpStore(){const s=await get('/api/storage');$('hpStore').textContent=s.ok?'Heat pump history '+kb(stoSum(s,null,'wpm')):''}
+async function loadHpLive(){const i=HP.i,l=await get('/api/wpm',hpQ());if(i==HP.i&&l&&l.cfg){HP.live=l;renderHpLive()}}
+async function loadHpStore(){const s=await get('/api/storage'),p=HP.i?'/2':'/';
+  $('hpStore').textContent=s.ok?hpName(HP.i)+' history '+kb(stoSum(s,['m','h','d','e'].map(x=>p+x),'wpm')):''}
 function hpTile(name,reg,v,sub,color){const t=evEl('div','t');
   t.innerHTML=`<div class="lbl"><span>${color?`<span class="ev-key" style="background:${color}"></span> `:''}${name}</span><span class="reg">${reg}</span></div>`+
     `<div class="big">${hpF(v)}<span class="unit">°C</span></div><div class="mut">${sub}</div>`;return t}
 function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{},i=l.i||{},s=l.set||{};
-  const top=!l.on?'Reading the heat pump manager is off. Switch it on under Connection below.':
+  const top=!l.on?`Reading ${l.name} is off. Switch it on under Connection below.`:
     !ok?`No answer from the WPM (address ${c.addr}): ${l.link.err}. Check the wiring, the LWPM 410 card and the Modem settings on the WPM.`:'';
   $('hpMsgTop').style.display=top?'block':'none';$('hpMsgTop').textContent=top;
   $('hpFault').style.display=l.flt?'block':'none';$('hpFault').textContent=l.flt?`⚠ Fault ${l.flt}: ${l.fltn}`:'';
@@ -2002,7 +2022,7 @@ function renderHpLive(){const l=HP.live,c=l.cfg,t=l.t||{},ok=l.link.ok,o=l.o||{}
     (l.c.length?`<div class="mut" style="margin-top:8px">Coils ON: ${l.c.filter(x=>x[1]).map(x=>x[0]).join(', ')||'none'}</div>`:'')+
     (l.abs.length||l.absC.length?`<div class="mut" style="margin-top:4px">Not available (skipped): ${l.abs.map(x=>'R'+x).concat(l.absC.map(x=>'coil '+x)).join(', ')}</div>`:'')}
 function fillHpCfg(){const c=HP.live.cfg,v=(id,x)=>$(id).value=x;
-  $('hpOn').checked=!!c.on;v('hpAddr',c.addr);v('hpFc',c.fc);v('hpOfs',c.ofs);v('hpTs',c.ts);v('hpDs',c.ds);v('hpBlk',c.blk);v('hpPoll',c.poll);v('hpFlow',c.flow);v('hpKw',c.kw);
+  $('hpOn').checked=!!c.on;v('hpName',c.name);v('hpAddr',c.addr);v('hpFc',c.fc);v('hpOfs',c.ofs);v('hpTs',c.ts);v('hpDs',c.ds);v('hpBlk',c.blk);v('hpPoll',c.poll);v('hpFlow',c.flow);v('hpKw',c.kw);
   fillHpCtl()}
 // control inputs: filled from the WPM's values (data-v = value read), highlighted while changed
 const HP_CTL_IN=['hpDhwT','hpDhwH','hpShift','hpEnd','hpFix','hpHyst'];
@@ -2023,26 +2043,27 @@ function renderHpCtl(l){const k=l.ctl||{},wr=!!k.wr;
 $('hpModeSeg').onclick=async e=>{const b=e.target.closest('button');if(!b||b.disabled)return;const m=+b.dataset.m,q={mode:m};
   if(m==2)q.vac=$('hpVac').value;if(m==3)q.party=$('hpParty').value;
   const txt=HP_MODE[m]+(m==2?` for ${q.vac} days`:m==3?` for ${q.party} h`:'');
-  if(!confirm(`Set the heat pump to ${txt}?`))return;
-  if(done(await call('/api/wpm/set',q),'Mode: '+txt))loadHpLive()};
+  if(!confirm(`Set ${hpName(HP.i)} to ${txt}?`))return;
+  if(done(await call('/api/wpm/set',hpQ(q)),hpName(HP.i)+' mode: '+txt))loadHpLive()};
 async function hpDhw(){const stop=!(HP.live.ctl&&HP.live.ctl.dhwStop);
-  if(!confirm(stop?'Stop hot water? The WPM gets a hot water block over the whole day until you resume.':'Resume hot water? The saved block times are written back.'))return;
-  if(done(await call('/api/wpm/dhw',{stop:stop?1:0}),stop?'Hot water stopped':'Hot water resumed'))loadHpLive()}
+  if(!confirm(hpName(HP.i)+': '+(stop?'stop hot water? The WPM gets a hot water block over the whole day until you resume.':'resume hot water? The saved block times are written back.')))return;
+  if(done(await call('/api/wpm/dhw',hpQ({stop:stop?1:0})),stop?'Hot water stopped':'Hot water resumed'))loadHpLive()}
 function hpShift(d){const e=$('hpShift');e.value=Math.max(-19,Math.min(19,(+e.value||0)+d));e.classList.toggle('changed',e.value!==e.dataset.v)}
 async function hpSetApply(card){const q={},ch=[];
   $(card).querySelectorAll('input[data-k]').forEach(e=>{if(e.value!==e.dataset.v){q[e.dataset.k]=e.value;ch.push(e)}});
   if(!ch.length){toast('Nothing changed');return}
-  const j=await call('/api/wpm/set',q);
-  if(done(j,'Written to the WPM')){await loadHpLive();fillHpCtl()}
+  const j=await call('/api/wpm/set',hpQ(q));
+  if(done(j,'Written to '+hpName(HP.i))){await loadHpLive();fillHpCtl()}
   else if(j.res)for(const r of j.res)if(r.ok){const e=ch.find(x=>x.dataset.k==r.k);if(e){e.dataset.v=e.value;e.classList.remove('changed')}}}
 async function saveHp(){const n=id=>$(id).value;
-  const q={section:'wpm',on:$('hpOn').checked?1:0,addr:n('hpAddr'),fc:n('hpFc'),ofs:n('hpOfs'),ts:n('hpTs'),ds:n('hpDs'),blk:n('hpBlk'),poll:n('hpPoll'),flow:n('hpFlow'),kw:n('hpKw')};
-  if(done(await call('/api/config',q),'Heat pump settings saved'))loadHp()}
+  const q={section:'wpm',hp:HP.i,on:$('hpOn').checked?1:0,name:n('hpName').trim(),addr:n('hpAddr'),fc:n('hpFc'),ofs:n('hpOfs'),ts:n('hpTs'),ds:n('hpDs'),blk:n('hpBlk'),poll:n('hpPoll'),flow:n('hpFlow'),kw:n('hpKw')};
+  if(done(await call('/api/config',q),q.name+' settings saved')){await poll1();loadHp()}}
+$('hpSel').onclick=e=>{const b=e.target.closest('button');if(b)hpPick(+b.dataset.i)};
 $('hpRange').onclick=e=>{const r=e.target.dataset.r;if(!r)return;HP.range=r;
   [...$('hpRange').children].forEach(b=>b.classList.toggle('on',b.dataset.r==r));loadHp(false)};
 async function hpClear(){
-  if(!confirm('Delete all heat pump history on the controller? The settings stay. This cannot be undone.'))return;
-  if(done(await call('/api/wpm/clear'),'Heat pump history cleared'))loadHp(false)}
+  if(!confirm(`Delete all ${hpName(HP.i)} history on the controller? The settings and the other heat pump's history stay. This cannot be undone.`))return;
+  if(done(await call('/api/wpm/clear',hpQ()),hpName(HP.i)+' history cleared'))loadHp(false)}
 // operation strip: one column per slot, split by heating / hot water / lock / off seconds; starts as ticks on top
 function hpOpChart(el,d,G){const n=G.length;
   if(!G.some(p=>p)){evEmpty(el,'No data for this period yet');return}
